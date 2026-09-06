@@ -6,6 +6,8 @@
 #   - systemd services (daemon & watchdog)
 #   - Binaries from /usr/local/bin
 #   - Configuration directory (/etc/mindgate)
+#   - Durable lock state (/var/lib/mindgate)
+#   - Bridge error log (/var/log/mindgate-bridge-error.log)
 #   - Native Messaging manifests from all browsers
 #   - Bridge and watchdog scripts
 #
@@ -21,6 +23,8 @@ fi
 
 INSTALL_BIN_DIR="/usr/local/bin"
 CONFIG_DIR="/etc/mindgate"
+STATE_DIR="/var/lib/mindgate"
+BRIDGE_LOG="/var/log/mindgate-bridge-error.log"
 
 echo "=========================================================="
 echo " MindGate MVP1 Uninstaller"
@@ -50,13 +54,14 @@ rm -f "${INSTALL_BIN_DIR}/mindgated"
 rm -f "${INSTALL_BIN_DIR}/mindgate"
 rm -f "${INSTALL_BIN_DIR}/mindgate-bridge.sh"
 rm -f "${INSTALL_BIN_DIR}/mindgate-watchdog.sh"
-rm -f "${INSTALL_BIN_DIR}/mindgate-uninstall.sh"
 echo "  ✓ Binaries and scripts removed."
 
-# 4. Remove configuration directory
-echo "[4/5] Removing configuration directory..."
+# 4. Remove configuration and runtime state
+echo "[4/6] Removing configuration and runtime state..."
 rm -rf "${CONFIG_DIR}"
-echo "  ✓ Configuration removed."
+rm -rf "${STATE_DIR}"
+rm -f "${BRIDGE_LOG}"
+echo "  ✓ Configuration, durable lock state, and bridge log removed."
 
 # 5. Remove Native Messaging manifests from all browsers
 #
@@ -67,7 +72,7 @@ echo "  ✓ Configuration removed."
 # — every uninstall silently left stale manifests behind pointing at
 # a bridge script that no longer exists. This list must always match
 # install.sh's GLOBAL_NMH_DIRS exactly, or this bug comes back.
-echo "[5/5] Removing Native Messaging manifests..."
+echo "[5/6] Removing Native Messaging manifests..."
 
 NMH_MANIFEST_NAME="com.mindgate.protector.json"
 
@@ -94,6 +99,12 @@ done
 if [[ ${REMOVED_COUNT} -eq 0 ]]; then
   echo "  ℹ No Native Messaging manifests found."
 fi
+
+# 6. Remove the installed uninstaller itself. This is last because the
+# script is still running from this path during the earlier steps.
+echo "[6/6] Removing installed uninstaller..."
+rm -f "${INSTALL_BIN_DIR}/mindgate-uninstall.sh"
+echo "  ✓ Installed uninstaller removed."
 
 # Final message
 echo
