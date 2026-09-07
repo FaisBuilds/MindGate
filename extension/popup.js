@@ -292,6 +292,10 @@
   document.querySelectorAll(".lock-btn-sm").forEach((btn) => {
     btn.addEventListener("click", () => {
       const durationSecs = parseInt(btn.dataset.duration, 10);
+      if (durationSecs < 15 * 60) {
+        alert("MindGate can't reliably enforce locks under 15 minutes; use a longer duration.");
+        return;
+      }
       const unlockAt = Date.now() + (durationSecs * 1000);
       chrome.storage.local.set({ lockState: { locked: true, unlockAt } });
     });
@@ -310,6 +314,10 @@
     }
 
     const durationSecs = value * multiplier;
+    if (durationSecs < 15 * 60) {
+      alert("MindGate can't reliably enforce locks under 15 minutes; use a longer duration.");
+      return;
+    }
     const unlockAt = Date.now() + (durationSecs * 1000);
     chrome.storage.local.set({ lockState: { locked: true, unlockAt } });
   });

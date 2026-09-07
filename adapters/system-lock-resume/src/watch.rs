@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures_util::stream::StreamExt;
 use zbus::Connection;
 
-use crate::login1::{ManagerProxy, SessionProxy};
+use crate::login1::{ManagerProxy, ScreenSaverProxy, SessionProxy};
 use crate::state::SharedState;
 
 /// How often the fallback reconciliation directly queries current state via
@@ -58,6 +58,36 @@ pub(crate) async fn run(state: Arc<SharedState>) {
 
         tokio::time::sleep(RECONNECT_BACKOFF).await;
     }
+}
+
+pub(crate) fn spawn_screensaver(state: Arc<SharedState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run_screensaver(state))
+}
+
+async fn run_screensaver(state: Arc<SharedState>) {
+    loop {
+        match watch_screensaver(&state).await {
+            Ok(()) => tracing::warn!("system-lock-resume: ScreenSaver watch ended"),
+            Err(error) => tracing::debug!(
+                error = %error,
+                "system-lock-resume: ScreenSaver unavailable, will retry"
+            ),
+        }
+        tokio::time::sleep(RECONNECT_BACKOFF).await;
+    }
+}
+
+async fn watch_screensaver(state: &SharedState) -> zbus::Result<()> {
+    let connection = Connection::session().await?;
+    let screensaver = ScreenSaverProxy::new(&connection).await?;
+    state.set_screensaver_locked(screensaver.get_active().await?, "ScreenSaver GetActive");
+    let mut signals = screensaver.receive_active_changed().await?;
+
+    while let Some(signal) = signals.next().await {
+        state.set_screensaver_locked(signal.args()?.active, "ScreenSaver ActiveChanged");
+    }
+
+    Err(stream_closed("ScreenSaver ActiveChanged"))
 }
 
 /// One connection lifetime: connect, resolve the session, subscribe, and

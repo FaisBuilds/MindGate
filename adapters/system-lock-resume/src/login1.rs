@@ -98,3 +98,19 @@ pub(crate) trait Session {
     #[zbus(property, name = "Type")]
     fn session_type(&self) -> zbus::Result<String>;
 }
+
+/// `org.freedesktop.ScreenSaver` — the desktop-session fallback used by
+/// light-locker and other screensaver implementations. Unlike logind, this
+/// interface reports its state through `GetActive` and `ActiveChanged`.
+#[zbus::proxy(
+    interface = "org.freedesktop.ScreenSaver",
+    default_service = "org.freedesktop.ScreenSaver",
+    default_path = "/org/freedesktop/ScreenSaver"
+)]
+pub(crate) trait ScreenSaver {
+    #[zbus(name = "GetActive")]
+    fn get_active(&self) -> zbus::Result<bool>;
+
+    #[zbus(signal, name = "ActiveChanged")]
+    fn active_changed(&self, active: bool) -> zbus::Result<()>;
+}

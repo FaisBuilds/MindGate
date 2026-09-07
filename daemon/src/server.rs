@@ -16,9 +16,13 @@
 //! this is what stops an arbitrary local user from spoofing a
 //! heartbeat or reading status for someone else's session.
 
+use crate::lease;
 use crate::AppState;
 use anyhow::{Context, Result};
-use mindgate_common::{socket_path, wire, Request, Response, StatusInfo};
+use mindgate_common::{
+    lock_duration_is_valid, socket_path, wire, LockState, Request, Response, StatusInfo,
+    MIN_LOCK_DURATION_MESSAGE,
+};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -195,11 +199,37 @@ async fn dispatch(req: Request, state: &AppState) -> Response {
     match req {
         Request::Status => build_status(state).await,
 
-        // UPDATED: Accept and save the lock_state from the extension heartbeat
+        // A heartbeat with null lockState means the extension has observed
+        // that the lock ended. Missing heartbeats do not reach this branch,
+        // so clearing here cannot turn an extension outage into an unlock.
         Request::ExtensionHeartbeat { lock_state } => {
             *state.last_heartbeat.lock().await = Some(Instant::now());
-            if let Some(ls) = lock_state {
-                *state.lock_state.lock().await = Some(ls);
+
+            if let Some(lock) = lock_state.as_ref() {
+                if lock.locked && !lock_duration_is_valid(lock.unlock_at, now_ms()) {
+                    return Response::Error {
+                        message: MIN_LOCK_DURATION_MESSAGE.into(),
+                    };
+                }
+            }
+
+            let mut current = state.lock_state.lock().await;
+            let current_active = current.as_ref().is_some_and(|lock| {
+                lock.locked && lock.unlock_at.is_none_or(|unlock_at| unlock_at > now_ms())
+            });
+
+            if current_active {
+                // The daemon owns the active lease. A heartbeat is evidence
+                // that the extension is alive, not permission to shorten or
+                // clear the lease.
+                tracing::debug!("ignoring extension lock state while durable lease is active");
+            } else {
+                *current = lock_state.filter(|lock| {
+                    lock.locked && lock.unlock_at.is_none_or(|unlock_at| unlock_at > now_ms())
+                });
+                if let Err(error) = lease::save(&state.lease_path, current.as_ref()) {
+                    tracing::error!(error = %error, "failed to persist durable lock lease");
+                }
             }
             Response::Ok
         }
@@ -212,27 +242,14 @@ async fn dispatch(req: Request, state: &AppState) -> Response {
 
         // UPDATED: Intercept Shutdown and reject if locked
         Request::Shutdown => {
-            let current_lock = state.lock_state.lock().await.clone();
+            let current_lock = active_lease(state).await;
 
             if let Some(lock) = current_lock {
                 if lock.locked {
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis() as u64;
-
-                    let is_expired = if let Some(unlock_at) = lock.unlock_at {
-                        unlock_at <= now_ms
-                    } else {
-                        false // "forever" lock never expires
+                    tracing::warn!("Shutdown rejected: MindGate is currently locked");
+                    return Response::Error {
+                        message: "MindGate is currently locked. Shutdown is disabled.".into(),
                     };
-
-                    if !is_expired {
-                        tracing::warn!("Shutdown rejected: MindGate is currently locked");
-                        return Response::Error {
-                            message: "MindGate is currently locked. Shutdown is disabled.".into(),
-                        };
-                    }
                 }
             }
 
@@ -250,11 +267,81 @@ async fn build_status(state: &AppState) -> Response {
         .unwrap_or(false);
 
     // UPDATED: Fetch and include the current lock state in the status response
-    let lock_state = state.lock_state.lock().await.clone();
+    let lock_state = active_lease(state).await;
 
     Response::Status(StatusInfo {
         daemon_running: true,
         extension_connected,
         lock_state,
     })
+}
+
+async fn active_lease(state: &AppState) -> Option<LockState> {
+    let mut lock = state.lock_state.lock().await;
+    let expired = lock.as_ref().is_some_and(|state| {
+        state
+            .unlock_at
+            .is_some_and(|unlock_at| unlock_at <= now_ms())
+    });
+
+    if expired {
+        *lock = None;
+        if let Err(error) = lease::save(&state.lease_path, None) {
+            tracing::error!(error = %error, "failed to remove expired durable lock lease");
+        }
+    }
+
+    lock.clone()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is before Unix epoch")
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mindgate_common::LockState;
+    use tokio::sync::Mutex;
+
+    fn test_state() -> AppState {
+        AppState {
+            last_heartbeat: Mutex::new(None),
+            started_at: Instant::now(),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            lock_state: Mutex::new(None),
+            lease_path: std::env::temp_dir().join("mindgate-test-lock.json"),
+        }
+    }
+
+    #[tokio::test]
+    async fn null_heartbeat_clears_expired_lock() {
+        let state = test_state();
+        *state.lock_state.lock().await = Some(LockState {
+            locked: true,
+            unlock_at: Some(1),
+        });
+
+        let response = dispatch(Request::ExtensionHeartbeat { lock_state: None }, &state).await;
+
+        assert!(matches!(response, Response::Ok));
+        assert!(state.lock_state.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn active_lease_survives_unlock_heartbeat() {
+        let state = test_state();
+        let lease = LockState {
+            locked: true,
+            unlock_at: Some(now_ms() + 60_000),
+        };
+        *state.lock_state.lock().await = Some(lease.clone());
+
+        dispatch(Request::ExtensionHeartbeat { lock_state: None }, &state).await;
+
+        assert_eq!(*state.lock_state.lock().await, Some(lease));
+    }
 }

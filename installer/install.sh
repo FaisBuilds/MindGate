@@ -134,6 +134,9 @@ echo "  ✓ Build complete."
 echo "[3/6] Installing binaries to ${INSTALL_BIN_DIR}..."
 install -o root -g root -m 755 "${REPO_ROOT}/target/release/mindgated" "${INSTALL_BIN_DIR}/mindgated"
 install -o root -g root -m 755 "${REPO_ROOT}/target/release/mindgate"  "${INSTALL_BIN_DIR}/mindgate"
+install -d -o root -g root -m 755 /usr/local/share/mindgate/extension
+cp -a "${REPO_ROOT}/extension/." /usr/local/share/mindgate/extension/
+chown -R root:root /usr/local/share/mindgate/extension
 echo "  ✓ Binaries installed."
 
 # ------------------------------------------------------------------

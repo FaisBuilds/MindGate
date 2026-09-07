@@ -74,6 +74,7 @@ use state::SharedState;
 pub struct LockWatcher {
     state: Arc<SharedState>,
     task: JoinHandle<()>,
+    screensaver_task: JoinHandle<()>,
 }
 
 impl LockWatcher {
@@ -104,6 +105,7 @@ impl Drop for LockWatcher {
         // as long as the process), but keeps tests and any short-lived
         // caller from leaking a task that polls D-Bus forever.
         self.task.abort();
+        self.screensaver_task.abort();
     }
 }
 
@@ -119,6 +121,11 @@ impl Drop for LockWatcher {
 pub async fn spawn() -> LockWatcher {
     let state = Arc::new(SharedState::default());
     let task = tokio::spawn(watch::run(state.clone()));
+    let screensaver_task = watch::spawn_screensaver(state.clone());
 
-    LockWatcher { state, task }
+    LockWatcher {
+        state,
+        task,
+        screensaver_task,
+    }
 }

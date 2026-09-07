@@ -8,8 +8,21 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::PathBuf;
 
+/// The daemon needs enough time to distinguish a real extension outage from
+/// transient browser and session activity.
+pub const MIN_LOCK_DURATION_MS: u64 = 15 * 60 * 1000;
+
+pub const MIN_LOCK_DURATION_MESSAGE: &str =
+    "MindGate can't reliably enforce locks under 15 minutes; use a longer duration.";
+
+/// Returns whether a newly-created finite lock meets the minimum duration.
+pub fn lock_duration_is_valid(unlock_at: Option<u64>, now_ms: u64) -> bool {
+    unlock_at.is_none()
+        || unlock_at.is_some_and(|at| at >= now_ms.saturating_add(MIN_LOCK_DURATION_MS))
+}
+
 /// Represents the current lock state of the extension.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LockState {
     pub locked: bool,

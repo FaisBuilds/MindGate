@@ -31,10 +31,10 @@
 
 use crate::server::HEARTBEAT_TIMEOUT;
 use crate::AppState;
+use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use system_lock_resume::LockWatcher;
-use tokio::process::Command;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -43,18 +43,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// connect yet."
 const STARTUP_GRACE: Duration = Duration::from_secs(90);
 
-/// Grace period after a session unlocks or the system resumes. Chromium may
-/// need time to thaw its service worker and deliver the first heartbeat.
-const RESUME_GRACE: Duration = HEARTBEAT_TIMEOUT;
-
-/// How many consecutive "never received a heartbeat at all" checks to
-/// tolerate after STARTUP_GRACE ends before actually killing. 2 means:
-/// the first post-grace tick that still sees `None` just warns and
-/// waits one more CHECK_INTERVAL (10s) instead of killing immediately —
-/// enough to cover the boot-race window above without meaningfully
-/// weakening protection against a genuinely-never-installed extension,
-/// which would keep missing every subsequent tick anyway.
-const NEVER_CONNECTED_TOLERANCE: u32 = 2;
+/// How many consecutive missed heartbeat checks are required before closing
+/// browsers. The second check absorbs a single scheduling or D-Bus jitter.
+const HEARTBEAT_MISS_THRESHOLD: u32 = 2;
 
 /// Every supported Chromium-based browser's process name.
 const SUPPORTED_BROWSER_PROCESSES: &[&str] = &[
@@ -67,27 +58,68 @@ const SUPPORTED_BROWSER_PROCESSES: &[&str] = &[
     "opera",
 ];
 
-/// FIX: Pass state reference so we can reset the heartbeat after killing.
 async fn close_supported_browsers(state: &AppState) {
-    for process in SUPPORTED_BROWSER_PROCESSES {
-        match Command::new("pkill").args(["-x", process]).status().await {
-            Ok(status) if status.success() => {
-                tracing::warn!("guardian: closed running instances of {process}");
+    let mut browser_pids = Vec::new();
+    let mut frozen_browser_found = false;
+
+    let entries = match fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(%error, "guardian: failed to scan /proc; deferring browser close");
+            return;
+        }
+    };
+
+    for entry in entries.flatten() {
+        let pid = match entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        {
+            Some(pid) if pid > 0 => pid,
+            _ => continue,
+        };
+        let process_dir = entry.path();
+        let process_name = match fs::read_to_string(process_dir.join("comm")) {
+            Ok(name) => name.trim().to_owned(),
+            Err(_) => continue,
+        };
+        if !SUPPORTED_BROWSER_PROCESSES.contains(&process_name.as_str()) {
+            continue;
+        }
+
+        match fs::read_to_string(process_dir.join("stat"))
+            .ok()
+            .and_then(|stat| process_state_from_stat(&stat))
+        {
+            Some('T' | 'D') => frozen_browser_found = true,
+            Some('R' | 'S') => browser_pids.push((pid, process_name)),
+            Some(state) => {
+                tracing::debug!(pid, process = %process_name, state = %state, "guardian: leaving browser process in non-running state alone")
             }
-            // pkill exits 1 when no matching process is found — not an error.
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!("guardian: failed to run pkill for {process}: {e}");
+            None => {
+                tracing::debug!(pid, process = %process_name, "guardian: could not read browser process state")
             }
         }
     }
 
-    // CRITICAL FIX: Set heartbeat to CURRENT TIME
-    // This gives the user a FULL HEARTBEAT_TIMEOUT to:
-    // 1. Reopen Chrome
-    // 2. Re-enable the extension
-    // 3. Let the extension send its first heartbeat
-    // The timeout value is defined in server.rs and must stay in sync.
+    if frozen_browser_found {
+        tracing::warn!(
+            "guardian: browser process is stopped or in uninterruptible sleep; deferring close"
+        );
+        return;
+    }
+
+    for (pid, process_name) in browser_pids {
+        // The state was checked immediately before this signal. A process
+        // that disappears or changes state is harmlessly ignored by kill.
+        if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+            tracing::warn!(pid, process = %process_name, "guardian: closed running browser process");
+        } else if let Some(error) = std::io::Error::last_os_error().raw_os_error() {
+            tracing::debug!(pid, process = %process_name, errno = error, "guardian: browser process could not be closed");
+        }
+    }
+
     *state.last_heartbeat.lock().await = Some(Instant::now());
     tracing::info!(
         "guardian: reset heartbeat timer - user has {:?} to reconnect",
@@ -95,20 +127,44 @@ async fn close_supported_browsers(state: &AppState) {
     );
 }
 
+fn process_state_from_stat(stat: &str) -> Option<char> {
+    let command_end = stat.rfind(')')?;
+    stat.get(command_end + 1..)?
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::process_state_from_stat;
+
+    #[test]
+    fn reads_process_state_after_command_name() {
+        assert_eq!(process_state_from_stat("123 (chrome) R 1 2 3"), Some('R'));
+        assert_eq!(
+            process_state_from_stat("123 (chrome helper) T 1 2 3"),
+            Some('T')
+        );
+        assert_eq!(process_state_from_stat("123 (chrome) D 1 2 3"), Some('D'));
+    }
+
+    #[test]
+    fn rejects_malformed_process_stat() {
+        assert_eq!(process_state_from_stat("123 chrome R 1 2 3"), None);
+        assert_eq!(process_state_from_stat("123 (chrome)"), None);
+    }
+}
+
 /// Spawns the background task. Call once from `main.rs`.
 pub fn spawn(state: Arc<AppState>, lock_watcher: LockWatcher) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(CHECK_INTERVAL);
 
-        // Local to this task, not shared/core state: counts consecutive
-        // post-grace checks that still see last_heartbeat == None. Reset
-        // to 0 the moment a real heartbeat ever arrives (last_heartbeat
-        // becomes Some), so this only ever matters during the initial
-        // boot-race window, never again afterward in the same run.
-        let mut never_connected_misses: u32 = 0;
-        let mut was_session_protected = lock_watcher.is_locked();
-        let mut resume_grace_until: Option<Instant> = None;
-
+        // Local to this task: counts consecutive checks without a recent
+        // heartbeat, regardless of whether the extension has ever connected.
+        let mut heartbeat_misses: u32 = 0;
         loop {
             interval.tick().await;
 
@@ -123,77 +179,42 @@ pub fn spawn(state: Arc<AppState>, lock_watcher: LockWatcher) {
                 );
                 continue;
             }
-            if was_session_protected && !session_protected {
-                resume_grace_until = Some(Instant::now() + RESUME_GRACE);
-                tracing::info!(
-                    "guardian: session resumed or unlocked — allowing extension {:?} to reconnect",
-                    RESUME_GRACE
-                );
-            }
-            was_session_protected = session_protected;
-
             if session_protected {
-                let last_heartbeat = *state.last_heartbeat.lock().await;
-                if last_heartbeat.is_none() {
-                    never_connected_misses = 0;
-                }
+                heartbeat_misses = 0;
                 continue;
             }
-
-            if resume_grace_until.is_some_and(|deadline| Instant::now() < deadline) {
-                continue;
-            }
-            resume_grace_until = None;
 
             let last_heartbeat = *state.last_heartbeat.lock().await;
 
             match last_heartbeat {
                 Some(t) => {
-                    // A heartbeat was received at some point — reset the
-                    // never-connected counter (irrelevant now) and fall
-                    // back to the original, unmodified strict check:
-                    // stale means kill, on this very tick, no extra
-                    // tolerance. This path's behavior is identical to
-                    // before this change.
-                    never_connected_misses = 0;
-
                     if t.elapsed() >= HEARTBEAT_TIMEOUT {
-                        tracing::warn!(
-                            "guardian: no heartbeat from extension in over {:?} — extension is \
-                             missing, disabled, or crashed. Closing supported browsers.",
-                            HEARTBEAT_TIMEOUT
-                        );
-                        close_supported_browsers(&state).await;
+                        heartbeat_misses += 1;
+                    } else {
+                        heartbeat_misses = 0;
                     }
                 }
                 None => {
-                    // Never received a single heartbeat yet. Could be a
-                    // genuinely dead/never-loaded extension, or just the
-                    // boot-race window described above. Give it
-                    // NEVER_CONNECTED_TOLERANCE consecutive ticks before
-                    // treating it as the former.
-                    never_connected_misses += 1;
-
-                    if never_connected_misses < NEVER_CONNECTED_TOLERANCE {
-                        tracing::warn!(
-                            "guardian: no heartbeat received yet ({}/{}) — waiting one more \
-                             check before assuming the extension is missing, in case this is \
-                             the startup race rather than a dead extension",
-                            never_connected_misses,
-                            NEVER_CONNECTED_TOLERANCE
-                        );
-                        continue;
-                    }
-
-                    tracing::warn!(
-                        "guardian: still no heartbeat after {} consecutive checks post-grace — \
-                         extension is missing, disabled, or crashed. Closing supported browsers.",
-                        never_connected_misses
-                    );
-                    close_supported_browsers(&state).await;
-                    never_connected_misses = 0;
+                    heartbeat_misses += 1;
                 }
             }
+
+            if heartbeat_misses < HEARTBEAT_MISS_THRESHOLD {
+                tracing::warn!(
+                    "guardian: heartbeat missed ({}/{}) — waiting for another check",
+                    heartbeat_misses,
+                    HEARTBEAT_MISS_THRESHOLD
+                );
+                continue;
+            }
+
+            tracing::warn!(
+                "guardian: heartbeat missed for {} consecutive checks — extension is missing, \
+                 disabled, or crashed. Closing supported browsers.",
+                heartbeat_misses
+            );
+            close_supported_browsers(&state).await;
+            heartbeat_misses = 0;
         }
     });
 }

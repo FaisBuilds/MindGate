@@ -1,4 +1,5 @@
 mod guardian;
+mod lease;
 mod self_watch;
 mod server;
 
@@ -28,8 +29,11 @@ pub struct AppState {
     /// intentionally shutting down.
     pub shutting_down: AtomicBool,
 
-    /// Tracks the current lock state reported by the extension.
+    /// The daemon-owned durable lock lease.
     pub lock_state: Mutex<Option<LockState>>,
+
+    /// Root-owned durable lock lease location.
+    pub lease_path: std::path::PathBuf,
 }
 
 /// Waits for a termination signal (SIGINT or SIGTERM).
@@ -74,11 +78,25 @@ async fn main() -> Result<()> {
     info!("MindGate daemon starting...");
 
     // Initialize shared state
+    let lease_path = lease::state_path();
+    let persisted_lock = match lease::load(&lease_path) {
+        Ok(lock) => lock,
+        Err(error) => {
+            warn!(error = %error, "failed to load durable lock lease; starting without one");
+            None
+        }
+    };
+
+    if persisted_lock.is_some() {
+        info!(path = %lease_path.display(), "restored durable lock lease");
+    }
+
     let state = Arc::new(AppState {
         last_heartbeat: Mutex::new(None),
         started_at: Instant::now(),
         shutting_down: AtomicBool::new(false),
-        lock_state: Mutex::new(None),
+        lock_state: Mutex::new(persisted_lock),
+        lease_path,
     });
 
     // system-lock-resume adapter. Fails safe to "unlocked" on its own

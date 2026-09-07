@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mindgate_common::{socket_path, wire, Request, Response};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -88,6 +89,10 @@ enum Commands {
     Doctor,
     /// View the daemon logs
     Logs,
+    /// List detected Chromium browser profiles and extension paths
+    Profiles,
+    /// Guide the user through loading the unpacked extension
+    Setup,
     /// Hidden subcommand used by browser extensions to bridge stdio to the daemon socket
     #[command(name = "nativebridge", hide = true)]
     NativeBridge,
@@ -121,9 +126,139 @@ async fn main() -> Result<()> {
         Commands::Status => run_status().await?,
         Commands::Doctor => run_doctor().await?,
         Commands::Logs => run_logs().await?,
+        Commands::Profiles => run_profiles()?,
+        Commands::Setup => run_setup()?,
         Commands::NativeBridge => run_native_bridge().await?,
     }
 
+    Ok(())
+}
+
+struct BrowserProfile {
+    browser: &'static str,
+    executable: &'static str,
+    extensions_url: &'static str,
+    profile: String,
+    path: PathBuf,
+}
+
+const BROWSER_CONFIGS: &[(&str, &str, &str, &str)] = &[
+    (
+        "Google Chrome",
+        "google-chrome",
+        "chrome://extensions",
+        ".config/google-chrome",
+    ),
+    (
+        "Chromium",
+        "chromium",
+        "chrome://extensions",
+        ".config/chromium",
+    ),
+    (
+        "Brave",
+        "brave-browser",
+        "brave://extensions",
+        ".config/BraveSoftware/Brave-Browser",
+    ),
+];
+
+fn extension_path() -> Result<PathBuf> {
+    let candidates = [
+        std::env::current_dir()?.join("extension"),
+        PathBuf::from("/usr/local/share/mindgate/extension"),
+        PathBuf::from("/usr/share/mindgate/extension"),
+    ];
+    candidates
+        .into_iter()
+        .find(|path| path.join("manifest.json").is_file())
+        .ok_or_else(|| anyhow::anyhow!("MindGate extension folder was not found"))
+}
+
+fn detected_profiles() -> Vec<BrowserProfile> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let mut profiles = Vec::new();
+    for &(browser, executable, extensions_url, config) in BROWSER_CONFIGS {
+        let root = home.join(config);
+        if !root.is_dir() || which(executable).is_none() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() && (name == "Default" || name.starts_with("Profile ")) {
+                profiles.push(BrowserProfile {
+                    browser,
+                    executable,
+                    extensions_url,
+                    profile: name,
+                    path,
+                });
+            }
+        }
+    }
+    profiles.sort_by(|left, right| left.path.cmp(&right.path));
+    profiles
+}
+
+fn which(executable: &str) -> Option<PathBuf> {
+    Command::new("which")
+        .arg(executable)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+}
+
+fn run_profiles() -> Result<()> {
+    let extension = extension_path()?;
+    let profiles = detected_profiles();
+    if profiles.is_empty() {
+        println!("No installed Google Chrome, Chromium, or Brave profiles were detected.");
+        return Ok(());
+    }
+    println!("MindGate extension folder: {}", extension.display());
+    for profile in profiles {
+        println!("{} / {}", profile.browser, profile.profile);
+        println!("  Browser profile: {}", profile.path.display());
+        println!("  Load unpacked:   {}", extension.display());
+    }
+    Ok(())
+}
+
+fn confirm_step(step: u32, instruction: &str) -> Result<()> {
+    println!("\n{}. {}", step, instruction);
+    println!("Press Enter after completing this step (or Ctrl-C to stop).");
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    println!("{}", theme::ok(&format!("Step {} confirmed", step)));
+    Ok(())
+}
+
+fn run_setup() -> Result<()> {
+    let extension = extension_path()?;
+    let profiles = detected_profiles();
+    if profiles.is_empty() {
+        anyhow::bail!("No installed supported Chromium browser profiles were detected.");
+    }
+
+    println!("MindGate setup: load the unpacked extension in each detected profile.");
+    for profile in profiles {
+        println!("\n{} / {}", profile.browser, profile.profile);
+        Command::new(profile.executable)
+            .arg(profile.extensions_url)
+            .spawn()
+            .with_context(|| format!("failed to open {}", profile.extensions_url))?;
+        confirm_step(1, "Enable Developer mode.")?;
+        confirm_step(2, "Click Load unpacked.")?;
+        confirm_step(3, &format!("Select this folder: {}", extension.display()))?;
+        println!("{}", theme::ok("Profile setup confirmed"));
+    }
     Ok(())
 }
 
