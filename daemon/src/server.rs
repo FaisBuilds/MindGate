@@ -1,20 +1,13 @@
-//! Unix domain socket server. This is the only way in: the CLI, and
-//! the browser extension's native-messaging bridge, talk to
-//! `mindgated` exclusively through here.
+//! Unix domain socket server. This is the only path in and out of the
+//! daemon for the CLI and system-level control plane.
 //!
-//! MVP1 scope cut: no rule-mutation requests anymore (previously
-//! `AddWebsite` / `AddKeyword` / `AddPath` / `RemovePath` / `List` /
-//! `Lock`). Per the MVP1 doc: "The daemon never decides what to
-//! block. It only protects the blocker." — so it has nothing to store
-//! or serve back about rules. The only two requests left are `Status`
-//! (for `mindgate status` / `doctor`) and `ExtensionHeartbeat` (so
-//! `guardian.rs` knows the extension is alive).
+//! The daemon no longer protects a browser extension; it owns the durable
+//! lock lease and guards the local proxy enforcement path. The request set is
+//! therefore limited to status, lock, unlock, and shutdown operations.
 //!
 //! Authorization: every accepted connection's peer UID is checked via
 //! `SO_PEERCRED` before any request on it is processed. Only the
-//! socket owner (the daemon's own UID) or root may issue commands —
-//! this is what stops an arbitrary local user from spoofing a
-//! heartbeat or reading status for someone else's session.
+//! socket owner (the daemon's own UID) or root may issue commands.
 
 use crate::lease;
 use crate::AppState;
@@ -25,25 +18,13 @@ use mindgate_common::{
 };
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
-/// How stale a heartbeat can be before the extension is considered
-/// disconnected — shared by both `mindgate status`'s report AND
-/// `guardian.rs`'s browser-close trigger, so the two can never
-/// disagree about whether the extension is connected.
-///
-/// 150s: comfortable headroom over the extension's real ~60s
-/// `chrome.alarms` sync cadence (Chrome enforces a 1-minute floor on
-/// alarm periods for installed extensions) plus scheduling jitter,
-/// without being so loose that a genuinely dead extension takes
-/// minutes to show up as gone.
-///
-/// CRITICAL: This value MUST match the "150s" mentioned in guardian.rs
-/// comments and close_supported_browsers() — a mismatch causes the
-/// daemon and CLI to disagree about whether the extension is alive.
-pub(crate) const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(150);
+/// The proxy layer is the enforcement surface; no browser heartbeat timeout is
+/// used here. The daemon still validates caller identity via `SO_PEERCRED`.
 
 /// Look up the connecting peer's UID via `SO_PEERCRED`. Returns `None`
 /// if the platform/socket doesn't support it, which callers treat as
@@ -199,38 +180,23 @@ async fn dispatch(req: Request, state: &AppState) -> Response {
     match req {
         Request::Status => build_status(state).await,
 
-        // A heartbeat with null lockState means the extension has observed
-        // that the lock ended. Missing heartbeats do not reach this branch,
-        // so clearing here cannot turn an extension outage into an unlock.
-        Request::ExtensionHeartbeat { lock_state } => {
-            *state.last_heartbeat.lock().await = Some(Instant::now());
-
-            if let Some(lock) = lock_state.as_ref() {
-                if lock.locked && !lock_duration_is_valid(lock.unlock_at, now_ms()) {
-                    return Response::Error {
-                        message: MIN_LOCK_DURATION_MESSAGE.into(),
-                    };
-                }
+        Request::Lock { unlock_at } => {
+            if !lock_duration_is_valid(unlock_at, now_ms()) {
+                return Response::Error { message: MIN_LOCK_DURATION_MESSAGE.into() };
             }
-
-            let mut current = state.lock_state.lock().await;
-            let current_active = current.as_ref().is_some_and(|lock| {
-                lock.locked && lock.unlock_at.is_none_or(|unlock_at| unlock_at > now_ms())
-            });
-
-            if current_active {
-                // The daemon owns the active lease. A heartbeat is evidence
-                // that the extension is alive, not permission to shorten or
-                // clear the lease.
-                tracing::debug!("ignoring extension lock state while durable lease is active");
-            } else {
-                *current = lock_state.filter(|lock| {
-                    lock.locked && lock.unlock_at.is_none_or(|unlock_at| unlock_at > now_ms())
-                });
-                if let Err(error) = lease::save(&state.lease_path, current.as_ref()) {
-                    tracing::error!(error = %error, "failed to persist durable lock lease");
-                }
+            let lock = LockState { locked: true, unlock_at };
+            if let Err(error) = lease::save(&state.lease_path, Some(&lock)) {
+                return Response::Error { message: format!("could not save lock: {error}") };
             }
+            *state.lock_state.lock().await = Some(lock);
+            Response::Ok
+        }
+
+        Request::Unlock => {
+            if active_lease(state).await.is_some() {
+                return Response::Error { message: "MindGate is locked until its timer ends; unlock is disabled.".into() };
+            }
+            let _ = lease::save(&state.lease_path, None);
             Response::Ok
         }
 
@@ -261,17 +227,12 @@ async fn dispatch(req: Request, state: &AppState) -> Response {
 }
 
 async fn build_status(state: &AppState) -> Response {
-    let last_heartbeat = *state.last_heartbeat.lock().await;
-    let extension_connected = last_heartbeat
-        .map(|t| t.elapsed() < HEARTBEAT_TIMEOUT)
-        .unwrap_or(false);
-
-    // UPDATED: Fetch and include the current lock state in the status response
     let lock_state = active_lease(state).await;
 
     Response::Status(StatusInfo {
         daemon_running: true,
-        extension_connected,
+        proxy_running: state.proxy_running.load(Ordering::Acquire),
+        proxy_address: Some(std::env::var("MINDGATE_PROXY_ADDRESS").unwrap_or_else(|_| "127.0.0.1:8080".into())),
         lock_state,
     })
 }
@@ -309,7 +270,7 @@ mod tests {
 
     fn test_state() -> AppState {
         AppState {
-            last_heartbeat: Mutex::new(None),
+            proxy_running: std::sync::atomic::AtomicBool::new(false),
             started_at: Instant::now(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             lock_state: Mutex::new(None),
@@ -318,21 +279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn null_heartbeat_clears_expired_lock() {
-        let state = test_state();
-        *state.lock_state.lock().await = Some(LockState {
-            locked: true,
-            unlock_at: Some(1),
-        });
-
-        let response = dispatch(Request::ExtensionHeartbeat { lock_state: None }, &state).await;
-
-        assert!(matches!(response, Response::Ok));
-        assert!(state.lock_state.lock().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn active_lease_survives_unlock_heartbeat() {
+    async fn active_lease_is_returned_in_status() {
         let state = test_state();
         let lease = LockState {
             locked: true,
@@ -340,8 +287,10 @@ mod tests {
         };
         *state.lock_state.lock().await = Some(lease.clone());
 
-        dispatch(Request::ExtensionHeartbeat { lock_state: None }, &state).await;
-
-        assert_eq!(*state.lock_state.lock().await, Some(lease));
+        let response = dispatch(Request::Status, &state).await;
+        match response {
+            Response::Status(status) => assert_eq!(status.lock_state, Some(lease)),
+            _ => panic!("expected status response"),
+        }
     }
 }

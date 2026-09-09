@@ -6,7 +6,7 @@
 
 **A stubborn browser protector for Linux.**
 
-Most focus-blockers ask you to behave. MindGate doesn't ask — it enforces, through a daemon that refuses to shut down while a lock is active, and refuses to let your browser stay open if you try to route around it.
+Most focus-blockers ask you to behave. MindGate doesn't ask — it enforces, through a daemon that refuses to shut down while a lock is active and enforces the local proxy gate while a lock remains active.
 
 *Protect your future self.*
 
@@ -142,7 +142,7 @@ No. No server exists to phone home to. No accounts, no analytics, no telemetry �
 
 ## Architecture, in one paragraph
 
-The extension (Manifest V3, `declarativeNetRequest` + `webNavigation`) owns every blocking decision and never asks the daemon for permission to block something. The daemon (`mindgated`, Rust) knows almost nothing about *what's* blocked — it only tracks whether the extension is alive, via a heartbeat over native messaging, and whether a lock is active, so it can refuse to stop and can close browsers if the extension vanishes. A companion watchdog and the daemon watch each other, so stopping MindGate means deliberately killing two independent systemd units, not one. Full detail: `ARCHITECTURE.md`.
+The daemon owns the lock state and enforces the local proxy gate. The CLI is the control surface, and the daemon remains the single authority that refuses shutdown while a lock is active. A companion watchdog and the daemon watch each other, so stopping MindGate means deliberately killing two independent systemd units, not one.
 
 ## Contributing
 

@@ -1,5 +1,7 @@
+mod ca;
 mod guardian;
 mod lease;
+mod proxy;
 mod self_watch;
 mod server;
 
@@ -13,13 +15,14 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-/// Shared daemon state.
+/// Shared daemon state for the v2 proxy-first model.
 ///
-/// Per MVP1: The daemon deliberately knows almost nothing.
-/// It only protects the browser extension.
+/// The daemon owns the durable lock lease and guards the local proxy
+/// enforcement path; it no longer depends on a browser extension as the
+/// enforcement surface.
 pub struct AppState {
-    /// Updated whenever the extension sends a heartbeat.
-    pub last_heartbeat: Mutex<Option<Instant>>,
+    /// Whether the local v2 enforcement proxy is accepting connections.
+    pub proxy_running: AtomicBool,
 
     /// Used by guardian.rs to avoid immediately closing browsers while
     /// the extension is still starting after boot.
@@ -92,21 +95,22 @@ async fn main() -> Result<()> {
     }
 
     let state = Arc::new(AppState {
-        last_heartbeat: Mutex::new(None),
+        proxy_running: AtomicBool::new(false),
         started_at: Instant::now(),
         shutting_down: AtomicBool::new(false),
         lock_state: Mutex::new(persisted_lock),
         lease_path,
     });
 
-    // system-lock-resume adapter. Fails safe to "unlocked" on its own
-    // (see adapters/system-lock-resume) — a problem in this adapter
-    // degrades guardian back to its pre-adapter behavior, never to a
-    // new failure mode.
-    let lock_watcher = system_lock_resume::spawn().await;
-
-    // Spawn background protection and health tasks
-    guardian::spawn(state.clone(), lock_watcher);
+    // Direct daemon-owned v2 flow: no separate adapter layer, no external
+    // plugin boundary. The daemon owns the lock state and proxy gate itself.
+    // It also installs/generates a local root CA so HTTPS traffic can be
+    // terminated and re-encrypted for policy checks.
+    if let Err(error) = ca::ensure_ca() {
+        warn!(%error, "failed to initialize local MITM CA; HTTPS interception will be unavailable");
+    }
+    proxy::spawn(state.clone());
+    guardian::spawn(state.clone());
     self_watch::spawn();
 
     // Run the Unix Domain Socket server and wait for shutdown

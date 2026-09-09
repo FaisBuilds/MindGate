@@ -1,6 +1,6 @@
 //! mindgate-common
 //!
-//! Shared types used by the CLI, daemon, and browser extension.
+//! Shared types used by the CLI and daemon.
 //! This crate defines the IPC protocol and socket framing.
 //! It deliberately knows nothing about blocking rules.
 
@@ -31,8 +31,6 @@ pub struct LockState {
 }
 
 /// Requests sent to the daemon via the Unix domain socket.
-/// Note: `content = "args"` was removed to allow the browser extension
-/// to send a flat JSON object: { "cmd": "ExtensionHeartbeat", "lockState": ... }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd")]
 pub enum Request {
@@ -40,13 +38,12 @@ pub enum Request {
     Ping,
     /// Request daemon version info.
     Version,
-    /// Sent by the browser extension to prove it is alive.
-    ExtensionHeartbeat {
-        #[serde(default, rename = "lockState")]
-        lock_state: Option<LockState>,
-    },
-    /// Request current daemon and extension status (for `mindgate status`/`doctor`).
+    /// Request current daemon status (for `mindgate status`/`doctor`).
     Status,
+    /// Create a daemon-owned lock lease. `None` means forever.
+    Lock { unlock_at: Option<u64> },
+    /// Request an unlock. The daemon refuses this while a lease is active.
+    Unlock,
     /// Instruct the daemon to shut down gracefully (for `mindgate stop`).
     Shutdown,
 }
@@ -55,7 +52,10 @@ pub enum Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusInfo {
     pub daemon_running: bool,
-    pub extension_connected: bool,
+    #[serde(default)]
+    pub proxy_running: bool,
+    #[serde(default)]
+    pub proxy_address: Option<String>,
     #[serde(default)]
     pub lock_state: Option<LockState>,
 }
@@ -110,15 +110,12 @@ mod tests {
 
     #[test]
     fn wire_roundtrip() {
-        // Updated to match the new struct variant
-        let req = Request::ExtensionHeartbeat { lock_state: None };
+        let req = Request::Status;
         let bytes = wire::encode(&req).unwrap();
-
-        // Skip the first 4 bytes (length prefix) for decoding
         let decoded: Request = wire::decode(&bytes[4..]).unwrap();
 
         match decoded {
-            Request::ExtensionHeartbeat { lock_state: None } => {}
+            Request::Status => {}
             _ => panic!("wrong variant"),
         }
     }

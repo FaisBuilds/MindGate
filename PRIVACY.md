@@ -34,15 +34,14 @@ The daemon runs on your machine and communicates with the extension over a local
 - It uses `SO_PEERCRED` (a Linux kernel feature) to confirm that only your own user account, or root, can send it commands — a different local user on the same machine cannot query or control it.
 - It never makes an outbound network connection. There is no server for it to talk to, and no telemetry it reports.
 
-## What the `system-lock-resume` adapter accesses, and why
+## What local system state MindGate reads, and why
 
-The daemon includes one optional adapter that reads a small amount of additional local system state, worth calling out explicitly rather than leaving implicit:
+The daemon reads only the minimum local system state needed to keep the lock honest:
 
-- It talks to `systemd-logind`, a standard system service already running on your machine, over your machine's local D-Bus **system bus** — not the network, not a socket reachable from outside your machine.
-- It reads exactly one thing: whether your desktop session is currently locked, or your system is currently suspended. Nothing else — not what's on your screen, not what application has focus, not any content.
-- This exists so the daemon can tell the difference between "the browser is frozen because the screen is locked" and "the extension was actually disabled or removed" — without it, locking your screen for too long could incorrectly close your browser. See `ARCHITECTURE.md` for the technical detail.
-- This information is used only in memory, only by the daemon, only to decide whether to wait instead of closing your browser. It is never logged to a remote destination, never transmitted anywhere, and never shared with the extension beyond a single true/false signal factored into that one decision.
-- If this adapter can't reach `systemd-logind` for any reason, it reports "unlocked" and changes nothing else about how MindGate behaves — it fails safe rather than gaining any new capability.
+- It checks whether the desktop session is currently locked or the system is suspended, using local system services on the machine itself.
+- It does not inspect browser content, browsing history, or anything beyond the narrow lock-status signals needed to keep the enforcement gate sane.
+- This information is used only in memory by the daemon to decide whether a lock remains active or whether the local gate should remain enforced.
+- If that system check cannot be resolved, the daemon fails safe and does not gain any new bypass capability.
 
 ## Data storage and retention
 
@@ -71,7 +70,7 @@ Because MindGate is open source, you don't have to take this document's word for
 
 - Extension: `extension/` in the repository
 - Daemon: `daemon/` in the repository
-- The `system-lock-resume` adapter described above: `adapters/system-lock-resume/` in the repository
+- The local lock-state checks described above are part of the daemon and remain local-only.
 
 ## Contact
 
