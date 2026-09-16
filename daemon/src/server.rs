@@ -189,6 +189,26 @@ async fn dispatch(req: Request, state: &AppState) -> Response {
                 return Response::Error { message: format!("could not save lock: {error}") };
             }
             *state.lock_state.lock().await = Some(lock);
+
+            // Bring the network enforcement layer up immediately rather than
+            // waiting for the guardian's next reconciliation tick.
+            let proxy_address = std::env::var("MINDGATE_PROXY_ADDRESS")
+                .unwrap_or_else(|_| crate::proxy::DEFAULT_ADDRESS.to_string());
+            if !crate::netfilter::install_redirect(&proxy_address) {
+                tracing::warn!("nftables REDIRECT failed to install (is nft available?)");
+            }
+            let domains = state
+                .rules
+                .read()
+                .map(|rules| rules.domains.clone())
+                .unwrap_or_default();
+            let unresolved = crate::netfilter::install_fallback(&domains);
+            if !unresolved.is_empty() {
+                tracing::warn!(
+                    domains = ?unresolved,
+                    "some blocked domains could not be resolved for the network fallback"
+                );
+            }
             Response::Ok
         }
 
@@ -197,6 +217,34 @@ async fn dispatch(req: Request, state: &AppState) -> Response {
                 return Response::Error { message: "MindGate is locked until its timer ends; unlock is disabled.".into() };
             }
             let _ = lease::save(&state.lease_path, None);
+            if !crate::netfilter::clear() {
+                tracing::warn!("failed to clear nftables enforcement on unlock");
+            }
+            Response::Ok
+        }
+
+        Request::RulesGet => {
+            let rules = state.rules.read().unwrap_or_else(|e| e.into_inner());
+            Response::Rules(rules.to_wire())
+        }
+
+        Request::RulesSet { rules } => {
+            // SCOPE-V2 guarantee: once locked, the block list cannot be edited
+            // or cleared before the lock's end time.
+            if active_lease(state).await.is_some() {
+                return Response::Error {
+                    message: "MindGate is locked; the block list cannot be edited until the lock ends."
+                        .into(),
+                };
+            }
+            let list = crate::config::Blocklist::from(rules);
+            let path = crate::config::config_path();
+            if let Err(error) = crate::config::save(&path, &list) {
+                return Response::Error {
+                    message: format!("could not save block list: {error}"),
+                };
+            }
+            *state.rules.write().unwrap_or_else(|e| e.into_inner()) = list;
             Response::Ok
         }
 
@@ -250,6 +298,9 @@ async fn active_lease(state: &AppState) -> Option<LockState> {
         if let Err(error) = lease::save(&state.lease_path, None) {
             tracing::error!(error = %error, "failed to remove expired durable lock lease");
         }
+        if !crate::netfilter::clear() {
+            tracing::warn!("failed to clear nftables enforcement after lock expiry");
+        }
     }
 
     lock.clone()
@@ -274,6 +325,7 @@ mod tests {
             started_at: Instant::now(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             lock_state: Mutex::new(None),
+            rules: std::sync::RwLock::new(crate::config::Blocklist::default()),
             lease_path: std::env::temp_dir().join("mindgate-test-lock.json"),
         }
     }

@@ -1,5 +1,32 @@
 # Changelog
 
+## [Unreleased] — v2 (proxy-based enforcement, `v2-proxy-arch` working tree)
+
+Not released. The v2 branch (SCOPE-V2) replaces the extension with a system-wide
+local MITM proxy enforced by the root-owned daemon.
+
+### Working-tree changes (2026-09-14, uncommitted)
+- Real block list: `daemon/src/config.rs` (root-owned `/etc/mindgate/config.toml`,
+  atomic writes) + `daemon/src/policy.rs` (pure matching logic), replacing the
+  `MINDGATE_BLOCK_*` env placeholders.
+- New control-plane operations `RulesGet` / `RulesSet`; the server refuses rule
+  edits while a lock is active.
+- New CLI: `mindgate block ls|add|rm <domain|path|keyword|subreddit> <value>`.
+- Installer trim: `install.sh` native-messaging/extension steps removed;
+  `uninstall.sh` now removes the local MITM root CA from the system trust store
+  (SCOPE-V2 launch blocker) on Debian and RedHat-family systems.
+- Dead-dependency cleanup (`clap`, `rand_core`, `thiserror` in the daemon);
+  root `Bootstrap.sh` reduced to a wrapper over `installer/Bootstrap.sh`.
+- README/PRIVACY rewritten for the v2 story; install identity canonicalized to
+  `FaisBuilds`.
+
+### Still required before merge (SCOPE-V2 gates)
+- `cargo test --workspace` and the full lock-survival test matrix (browser
+  close, new profile, incognito, daemon kill, reboot, session lock/resume).
+- Traffic redirection (nftables), guardian enforcement, HTTPS body inspection,
+  logind session handling restore, and the remaining SCOPE-V2 open questions.
+
+
 ## [0.1.0] - 2026-09-04
 
 ### MindGate MVP1

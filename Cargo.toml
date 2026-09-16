@@ -15,7 +15,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 anyhow = "1"
-thiserror = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "fs", "process", "signal"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"

@@ -14,14 +14,11 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 # Added the "env-filter" feature here to fix the EnvFilter compilation error
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
-rand_core = { version = "0.6", features = ["std"] }
 libc = "0.2"
-clap = { workspace = true, features = ["derive"] }
 rustls = { version = "0.23", features = ["std", "ring"] }
 rustls-pemfile = "2"
 tokio-rustls = "0.26"

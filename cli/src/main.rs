@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use mindgate_common::{socket_path, wire, Request, Response};
+use mindgate_common::{socket_path, wire, BlockRules, Request, Response};
+use std::path::PathBuf;
 use std::process::Command;
+
+mod installer;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -72,8 +75,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Install MindGate (helper for the install script)
-    Install,
+    /// Install MindGate (run via sudo; pass --repo with a built source checkout)
+    Install { repo: Option<String> },
     /// Uninstall MindGate completely
     Uninstall,
     /// Start the MindGate daemon
@@ -88,10 +91,25 @@ enum Commands {
     Unlock,
     /// Check the status of the daemon and proxy
     Status,
+    /// Manage the block list: mindgate block <ls|add|rm>
+    Block {
+        #[command(subcommand)]
+        command: BlockCommand,
+    },
     /// Run a comprehensive health check of the MindGate setup
     Doctor,
     /// View the daemon logs
     Logs,
+}
+
+#[derive(Subcommand, Debug)]
+enum BlockCommand {
+    /// List the current block list
+    List,
+    /// Add a rule: mindgate block add <domain|path|keyword|subreddit> <value>
+    Add { kind: String, value: String },
+    /// Remove a rule: mindgate block rm <domain|path|keyword|subreddit> <value>
+    Remove { kind: String, value: String },
 }
 
 #[tokio::main]
@@ -99,9 +117,9 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Install => {
+        Commands::Install { repo } => {
             enforce_lock_check().await?;
-            run_install().await?;
+            run_install(repo).await?;
         }
         Commands::Uninstall => {
             enforce_lock_check().await?;
@@ -122,6 +140,7 @@ async fn main() -> Result<()> {
         Commands::Lock { duration } => run_lock(duration).await?,
         Commands::Unlock => run_unlock().await?,
         Commands::Status => run_status().await?,
+        Commands::Block { command } => run_block(command).await?,
         Commands::Doctor => run_doctor().await?,
         Commands::Logs => run_logs().await?,
     }
@@ -314,6 +333,94 @@ async fn run_unlock() -> Result<()> {
     Ok(())
 }
 
+async fn fetch_rules() -> Result<BlockRules> {
+    let response = send_daemon_request(Request::RulesGet).await?;
+    match response {
+        Response::Rules(rules) => Ok(rules),
+        Response::Error { message } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("Unexpected response from daemon"),
+    }
+}
+
+async fn send_rules(rules: BlockRules) -> Result<()> {
+    let response = send_daemon_request(Request::RulesSet { rules }).await?;
+    match response {
+        Response::Ok => Ok(()),
+        Response::Error { message } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("Unexpected response from daemon"),
+    }
+}
+
+async fn run_block(command: BlockCommand) -> Result<()> {
+    match command {
+        BlockCommand::List => {
+            let rules = fetch_rules().await?;
+            let sections: [(&str, &Vec<String>); 4] = [
+                ("Domains:", &rules.domains),
+                ("Paths:", &rules.paths),
+                ("Keywords:", &rules.keywords),
+                ("Subreddits:", &rules.subreddits),
+            ];
+            for (heading, values) in sections {
+                println!("{}", theme::bold_amber(heading));
+                if values.is_empty() {
+                    println!("  (none)");
+                    continue;
+                }
+                for value in values {
+                    println!("  {value}");
+                }
+            }
+            Ok(())
+        }
+        BlockCommand::Add { kind, value } => {
+            let mut rules = fetch_rules().await?;
+            let target = rules_field(&mut rules, &kind)?;
+            if target.iter().any(|existing| existing == &value) {
+                println!(
+                    "{}",
+                    theme::warn(&format!("Already blocked {kind}: {value} — nothing changed."))
+                );
+                return Ok(());
+            }
+            target.push(value.clone());
+            send_rules(rules).await?;
+            println!("{}", theme::ok(&format!("Blocked {kind}: {value}")));
+            Ok(())
+        }
+        BlockCommand::Remove { kind, value } => {
+            let mut rules = fetch_rules().await?;
+            let target = rules_field(&mut rules, &kind)?;
+            let before = target.len();
+            target.retain(|existing| existing != &value);
+            if target.len() == before {
+                println!(
+                    "{}",
+                    theme::warn(&format!("{kind} '{value}' is not on the block list — nothing changed."))
+                );
+                return Ok(());
+            }
+            send_rules(rules).await?;
+            println!("{}", theme::ok(&format!("Unblocked {kind}: {value}")));
+            Ok(())
+        }
+    }
+}
+
+/// Returns the mutable rule list for a kind name (case-insensitive), or a
+/// plain-English error for anything else — per the SCOPE-V2 CLI rule.
+fn rules_field<'a>(rules: &'a mut BlockRules, kind: &str) -> Result<&'a mut Vec<String>> {
+    match kind.to_ascii_lowercase().as_str() {
+        "domain" => Ok(&mut rules.domains),
+        "path" => Ok(&mut rules.paths),
+        "keyword" => Ok(&mut rules.keywords),
+        "subreddit" => Ok(&mut rules.subreddits),
+        _ => anyhow::bail!(
+            "Unknown rule kind '{kind}'. Use one of: domain, path, keyword, subreddit."
+        ),
+    }
+}
+
 async fn run_status() -> Result<()> {
     let response = send_daemon_request(Request::Status).await?;
     match response {
@@ -443,16 +550,8 @@ async fn check_systemctl_active(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn run_install() -> Result<()> {
-    println!(
-        "{}",
-        theme::dim("MindGate is typically installed via: curl -fsSL https://... | bash")
-    );
-    println!(
-        "{}",
-        theme::dim("If you are running from a source checkout, run: sudo ./installer/install.sh")
-    );
-    Ok(())
+async fn run_install(repo: Option<String>) -> Result<()> {
+    installer::install(repo).await
 }
 
 async fn run_uninstall() -> Result<()> {
@@ -469,17 +568,7 @@ async fn run_uninstall() -> Result<()> {
         return Ok(());
     }
 
-    let status = Command::new("sudo")
-        .arg("/usr/local/bin/mindgate-uninstall.sh")
-        .status()
-        .context("failed to execute uninstall script")?;
-
-    if !status.success() {
-        anyhow::bail!(
-            "Uninstall failed. You may need to run `sudo ./installer/uninstall.sh` manually."
-        );
-    }
-    Ok(())
+    installer::uninstall().await
 }
 
 async fn run_logs() -> Result<()> {

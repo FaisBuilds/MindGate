@@ -13,8 +13,9 @@ RestartSec=2
 # stop can't leave orphaned child processes behind.
 KillMode=control-group
 
-# Root is required: the daemon needs to send signals to browser processes
-# owned by other users (via pkill in guardian.rs).
+# Root is required: the daemon installs the local MITM root CA, manages the
+# nftables enforcement table, and owns the durable lock lease — all under
+# /etc and /var/lib, outside any user's writable space.
 User=root
 
 # Written by install.sh — MINDGATE_OWNER_UID identifies the real human

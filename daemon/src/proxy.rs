@@ -1,11 +1,27 @@
-//! Small local forward proxy for the v2 MVP.
+//! Small local MITM proxy for the v2 MVP.
 //!
-//! It deliberately keeps no browsing history. It only reads the request line
-//! and Host header long enough to apply the current block list. HTTPS CONNECT
-//! traffic is passed through as a tunnel; full TLS interception and CA setup
-//! are a later slice.
+//! It deliberately keeps no browsing history: it reads the request line and
+//! Host header, applies the current block list, then bridges the client to the
+//! real upstream. Nothing observed is logged or persisted beyond the `tracing`
+//! lines in `handle` (blocked-request host at `info`, connection diagnostics
+//! at `debug`/`warn`).
+//!
+//! Decision flow:
+//! - Block-list checks run against the request line **before** anything is
+//!   forwarded, and only while the daemon holds an active lock lease.
+//! - Plain HTTP requests are forwarded as-is (upstream port 80).
+//! - HTTPS `CONNECT` is terminated with a leaf certificate signed by the local
+//!   MindGate root CA (see [`crate::ca`]), bridged to a fresh upstream TLS
+//!   connection rooted at `webpki-roots`, then relayed bidirectionally.
+//!
+//! Note on protocol versions: the proxy offers no ALPN, so clients negotiate
+//! plain HTTP/1.1 over the MITM tunnel — exactly what the decrypted-request
+//! inspector reads. HTTP/2 (h2) is deliberately not advertised.
+//!
+//! The first block check (plaintext request line) still runs before any TLS;
+//! the second, decrypted check adds path/keyword/subreddit matching for HTTPS.
 
-use crate::{ca, AppState};
+use crate::{ca, policy, AppState};
 use anyhow::{Context, Result};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::io::Cursor;
@@ -17,91 +33,11 @@ use tracing::{info, warn};
 
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8080";
 
-fn env_list(name: &str) -> Vec<String> {
-    std::env::var(name)
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.trim_start_matches("*.").to_ascii_lowercase())
-        .collect()
-}
-
-fn normalize_host(host: &str) -> String {
-    host
-        .split_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(host)
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase()
-}
-
-fn normalize_path(path: &str) -> String {
-    let path = path.trim();
-    let path = path.strip_prefix("http://").unwrap_or(path);
-    let path = path.strip_prefix("https://").unwrap_or(path);
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    let path = path
-        .split_once('/')
-        .map(|(_, remainder)| format!("/{remainder}"))
-        .unwrap_or_else(|| "/".to_string());
-    path.to_ascii_lowercase()
-}
-
-fn blocked_hosts() -> Vec<String> {
-    env_list("MINDGATE_BLOCK_DOMAINS")
-}
-
-fn host_is_blocked(host: &str, blocked: &[String]) -> bool {
-    let host = normalize_host(host);
-    blocked
-        .iter()
-        .any(|rule| {
-            let rule = rule.trim_matches('/').to_ascii_lowercase();
-            host == rule || host.ends_with(&format!(".{rule}"))
-        })
-}
-
-fn path_is_blocked(path: &str, blocked: &[String]) -> bool {
-    let path = normalize_path(path);
-    blocked.iter().any(|rule| {
-        let rule = rule.trim_matches('/').to_ascii_lowercase();
-        if rule.is_empty() {
-            return false;
-        }
-        let prefixed = format!("/{rule}");
-        path == prefixed || path.starts_with(&format!("{prefixed}/"))
-    })
-}
-
-fn keyword_is_blocked(url: &str, blocked: &[String]) -> bool {
-    let url = url.to_ascii_lowercase();
-    blocked.iter().any(|rule| {
-        let rule = rule.to_ascii_lowercase();
-        !rule.is_empty() && url.contains(&rule)
-    })
-}
-
-fn subreddit_is_blocked(url: &str, blocked: &[String]) -> bool {
-    let url = url.to_ascii_lowercase();
-    blocked.iter().any(|rule| {
-        let rule = rule.trim_matches('/').trim_start_matches("r/").to_ascii_lowercase();
-        !rule.is_empty() && (url.contains(&format!("/r/{rule}")) || url.contains(&format!("r/{rule}")))
-    })
-}
-
-fn request_host(request: &str) -> Option<String> {
-    let first_line = request.lines().next()?;
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next()?;
-    let target = parts.next()?;
-    if method.eq_ignore_ascii_case("CONNECT") {
-        return Some(target.to_string());
-    }
-    request
-        .lines()
-        .find_map(|line| line.strip_prefix("Host:").or_else(|| line.strip_prefix("host:")))
-        .map(|host| host.trim().to_string())
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock is before Unix epoch")
+        .as_millis() as u64
 }
 
 fn connect_target(request: &str) -> Option<String> {
@@ -118,49 +54,60 @@ fn connect_target(request: &str) -> Option<String> {
                 .to_string(),
         );
     }
-    request_host(request)
-}
-
-fn request_url(request: &str, host_hint: &str) -> String {
-    let first_line = request.lines().next().unwrap_or_default();
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let target = parts.next().unwrap_or_default();
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        return host_hint.to_string();
-    }
-
-    if target.starts_with("http://") || target.starts_with("https://") {
-        return target.to_string();
-    }
-
-    let host = request_host(request).unwrap_or_else(|| host_hint.to_string());
-    if target.starts_with('/') || target.is_empty() {
-        format!("http://{host}{target}")
-    } else {
-        format!("http://{host}/{target}")
-    }
-}
-
-fn request_is_blocked(request: &str, host: &str) -> bool {
-    let url = request_url(request, host);
-    let host_rules = blocked_hosts();
-    let path_rules = env_list("MINDGATE_BLOCK_PATHS");
-    let keyword_rules = env_list("MINDGATE_BLOCK_KEYWORDS");
-    let subreddit_rules = env_list("MINDGATE_BLOCK_SUBREDDITS");
-
-    host_is_blocked(host, &host_rules)
-        || path_is_blocked(&url, &path_rules)
-        || keyword_is_blocked(&url, &keyword_rules)
-        || subreddit_is_blocked(&url, &subreddit_rules)
+    policy::request_host(request)
 }
 
 async fn reject(stream: &mut TcpStream) -> Result<()> {
-    stream
-        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .await?;
+    stream.write_all(HTTP_403).await?;
     Ok(())
+}
+
+/// The raw 403 served for a blocked request. Reused for plain HTTP and the
+/// decrypted HTTPS path. A styled block page is follow-up work.
+const HTTP_403: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Reads decrypted HTTP request headers (request line + header block) from a
+/// buffered byte stream, consuming exactly through the blank line that ends
+/// the header block. Returns `None` if the stream ends first or the headers
+/// exceed the defensive cap.
+async fn read_request_headers<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Option<String> {
+    use tokio::io::AsyncBufReadExt;
+
+    const HEADER_CAP: usize = 64 * 1024;
+
+    let mut acc: Vec<u8> = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await.ok()?;
+        if chunk.is_empty() {
+            return None;
+        }
+        let prior = acc.len();
+        acc.extend_from_slice(chunk);
+        if let Some(end) = find_header_end(&acc) {
+            // `end` is an offset into `acc`; only consume the part that lies
+            // within the current buffered chunk, leaving the rest for the
+            // relay below.
+            reader.consume(end.saturating_sub(prior));
+            acc.truncate(end);
+            return Some(String::from_utf8_lossy(&acc).into_owned());
+        }
+        reader.consume(chunk.len());
+        if acc.len() > HEADER_CAP {
+            return None;
+        }
+    }
+}
+
+/// Returns the byte index just past the first header terminator (`\r\n\r\n`
+/// or, defensively, `\n\n`).
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+        .or_else(|| bytes.windows(2).position(|window| window == b"\n\n").map(|index| index + 2))
 }
 
 fn rustls_server_config_for_host(host: &str) -> Result<ServerConfig> {
@@ -202,16 +149,21 @@ async fn handle(mut client: TcpStream, state: Arc<AppState>) -> Result<()> {
     }
     let request = String::from_utf8_lossy(&buffer[..count]);
     let host = connect_target(&request).unwrap_or_default();
+    // A lock only gates while its lease is active; an expired lease must stop
+    // gating even if no command has cleaned it up yet (auto-clear guarantee).
     let is_locked = state
         .lock_state
         .lock()
         .await
         .as_ref()
-        .is_some_and(|lock| lock.locked);
+        .is_some_and(|lock| lock.locked && lock.unlock_at.map_or(true, |at| at > now_ms()));
 
-    if is_locked && request_is_blocked(&request, &host) {
-        info!(host = %host, "proxy blocked request");
-        return reject(&mut client).await;
+    if is_locked {
+        let rules = state.rules.read().unwrap_or_else(|e| e.into_inner());
+        if policy::request_is_blocked(&request, &host, &rules) {
+            info!(host = %host, "proxy blocked request");
+            return reject(&mut client).await;
+        }
     }
 
     let is_connect = request
@@ -234,9 +186,30 @@ async fn handle(mut client: TcpStream, state: Arc<AppState>) -> Result<()> {
         let acceptor = TlsAcceptor::from(Arc::new(rustls_server_config_for_host(&host_name)?));
         let connector = TlsConnector::from(Arc::new(upstream_client_config()?));
 
+        // Terminate the client TLS first so the *decrypted* request can be
+        // inspected — this closes the "HTTPS is host-level only" WIP gap
+        // (path/keyword/subreddit rules now apply to HTTPS too).
         let mut client_tls = acceptor.accept(client).await?;
+        let mut reader = tokio::io::BufReader::new(&mut client_tls);
+
+        if is_locked {
+            let rules = state.rules.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(decrypted_request) = read_request_headers(&mut reader).await {
+                if policy::request_is_blocked(&decrypted_request, &host_name, &rules) {
+                    info!(
+                        host = %host_name,
+                        "proxy blocked HTTPS request (decrypted path/keyword/subreddit inspection)"
+                    );
+                    let _ = reader.get_mut().write_all(HTTP_403).await;
+                    return Ok(());
+                }
+            }
+        }
+
         let mut upstream_tls = connector.connect(host_name.clone().try_into()?, upstream).await?;
-        let _ = tokio::io::copy_bidirectional(&mut client_tls, &mut upstream_tls).await;
+        // `reader` forwards any bytes already buffered past the headers, then
+        // relays both directions (BufReader wraps &mut client_tls).
+        let _ = tokio::io::copy_bidirectional(&mut reader, &mut upstream_tls).await;
         return Ok(());
     }
 
@@ -277,41 +250,21 @@ pub fn spawn(state: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_is_blocked, keyword_is_blocked, path_is_blocked, request_host, request_is_blocked, subreddit_is_blocked};
+    use super::connect_target;
 
     #[test]
-    fn matches_domains_and_subdomains() {
-        let rules = vec!["example.com".to_string()];
-        assert!(host_is_blocked("example.com:443", &rules));
-        assert!(host_is_blocked("www.example.com", &rules));
-        assert!(!host_is_blocked("notexample.com", &rules));
+    fn reads_connect_target() {
+        assert_eq!(
+            connect_target("CONNECT example.com:443 HTTP/1.1\r\n\r\n"),
+            Some("example.com:443".into())
+        );
     }
 
     #[test]
-    fn reads_connect_host() {
-        assert_eq!(request_host("CONNECT example.com:443 HTTP/1.1\r\n\r\n"), Some("example.com:443".into()));
-    }
-
-    #[test]
-    fn matches_path_keyword_and_subreddit_rules() {
-        std::env::set_var("MINDGATE_BLOCK_DOMAINS", "reddit.com");
-        std::env::set_var("MINDGATE_BLOCK_PATHS", "/search");
-        std::env::set_var("MINDGATE_BLOCK_KEYWORDS", "facebook");
-        std::env::set_var("MINDGATE_BLOCK_SUBREDDITS", "askscience");
-
-        let path_rules = vec!["/search".to_string()];
-        let keyword_rules = vec!["facebook".to_string()];
-        let subreddit_rules = vec!["askscience".to_string()];
-
-        let request = "GET http://reddit.com/r/askscience/new HTTP/1.1\r\nHost: reddit.com\r\n\r\n";
-        assert!(path_is_blocked("http://example.com/search?q=test", &path_rules));
-        assert!(keyword_is_blocked("https://example.com/search?query=facebook", &keyword_rules));
-        assert!(subreddit_is_blocked(request, &subreddit_rules));
-        assert!(request_is_blocked(request, "reddit.com"));
-
-        let _ = std::env::remove_var("MINDGATE_BLOCK_DOMAINS");
-        let _ = std::env::remove_var("MINDGATE_BLOCK_PATHS");
-        let _ = std::env::remove_var("MINDGATE_BLOCK_KEYWORDS");
-        let _ = std::env::remove_var("MINDGATE_BLOCK_SUBREDDITS");
+    fn reads_http_proxy_target() {
+        assert_eq!(
+            connect_target("GET http://example.com/foo HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+            Some("example.com".into())
+        );
     }
 }

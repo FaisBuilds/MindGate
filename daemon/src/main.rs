@@ -1,9 +1,13 @@
 mod ca;
+mod config;
 mod guardian;
 mod lease;
+mod netfilter;
+mod policy;
 mod proxy;
 mod self_watch;
 mod server;
+mod session;
 
 use anyhow::Result;
 use mindgate_common::LockState;
@@ -24,16 +28,22 @@ pub struct AppState {
     /// Whether the local v2 enforcement proxy is accepting connections.
     pub proxy_running: AtomicBool,
 
-    /// Used by guardian.rs to avoid immediately closing browsers while
-    /// the extension is still starting after boot.
+    /// Ticks before the guardian considers startup 'settled' (leftover from
+    /// the MVP1 extension-heartbeat era; retained for stability/behavioral
+    /// continuity while the guardian is reworked for the proxy gate).
     pub started_at: Instant,
 
-    /// Prevents the guardian from killing browsers while the daemon is
-    /// intentionally shutting down.
+    /// Prevents the guardian from acting while the daemon is intentionally
+    /// shutting down.
     pub shutting_down: AtomicBool,
 
     /// The daemon-owned durable lock lease.
     pub lock_state: Mutex<Option<LockState>>,
+
+    /// The in-memory block list. The proxy reads this on every connection;
+    /// `server.rs` refreshes it whenever the rules are loaded or edited.
+    /// `std::sync::RwLock` (not async) because matching is fast and blocking.
+    pub rules: std::sync::RwLock<crate::config::Blocklist>,
 
     /// Root-owned durable lock lease location.
     pub lease_path: std::path::PathBuf,
@@ -94,11 +104,24 @@ async fn main() -> Result<()> {
         info!(path = %lease_path.display(), "restored durable lock lease");
     }
 
+    // Load the block list from disk. A missing/unparseable file is an empty
+    // list, never a fatal error — the proxy then simply blocks nothing until
+    // the user adds rules via `mindgate block ...`.
+    let rules_path = config::config_path();
+    let rules = match config::load(&rules_path) {
+        Ok(rules) => rules,
+        Err(error) => {
+            warn!(error = %error, "failed to load block list; starting empty");
+            config::Blocklist::default()
+        }
+    };
+
     let state = Arc::new(AppState {
         proxy_running: AtomicBool::new(false),
         started_at: Instant::now(),
         shutting_down: AtomicBool::new(false),
         lock_state: Mutex::new(persisted_lock),
+        rules: std::sync::RwLock::new(rules),
         lease_path,
     });
 
@@ -112,6 +135,29 @@ async fn main() -> Result<()> {
     proxy::spawn(state.clone());
     guardian::spawn(state.clone());
     self_watch::spawn();
+    session::spawn();
+
+    // If a lock survived a restart/reboot, bring the nftables enforcement
+    // layer up immediately rather than waiting for the guardian's first
+    // reconciliation tick (which stays as the safety net).
+    let lock_armed = state
+        .lock_state
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|lock| lock.locked);
+    if lock_armed {
+        let proxy_address = std::env::var("MINDGATE_PROXY_ADDRESS")
+            .unwrap_or_else(|_| proxy::DEFAULT_ADDRESS.to_string());
+        if !netfilter::install_redirect(&proxy_address) {
+            warn!("failed to restore nftables REDIRECT for a restored lock (is nft available?)");
+        }
+        let rules = state.rules.read().map(|r| r.clone()).unwrap_or_default();
+        let unresolved = netfilter::install_fallback(&rules.domains);
+        if !unresolved.is_empty() {
+            warn!(domains = ?unresolved, "could not resolve some blocked domains for the network fallback");
+        }
+    }
 
     // Run the Unix Domain Socket server and wait for shutdown
     let server_future = server::run(state.clone());

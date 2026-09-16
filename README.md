@@ -6,7 +6,7 @@
 
 **A stubborn browser protector for Linux.**
 
-Most focus-blockers ask you to behave. MindGate doesn't ask — it enforces, through a daemon that refuses to shut down while a lock is active and enforces the local proxy gate while a lock remains active.
+Most focus-blockers ask you to behave. MindGate doesn't ask — it enforces: a root-owned daemon that refuses to shut down while a lock is active, a local proxy that sits between your browser and the internet, and a system-wide lock that no extension, incognito window, or extra browser profile can escape.
 
 *Protect your future self.*
 
@@ -38,115 +38,97 @@ Most focus-blockers ask you to behave. MindGate doesn't ask — it enforces, thr
 
 Every distraction-blocker has the same design flaw: it's a browser extension, and browser extensions can be disabled in three clicks by the exact same person they're supposed to be protecting. The moment your willpower runs out — which is the only moment that matters — you disable it, and it let you.
 
-MindGate is built on the assumption that you, mid-lapse, are not a trustworthy source of instructions. So it splits itself in two, on purpose, so that no single piece of it can be talked out of doing its job:
+MindGate is built on the assumption that you, mid-lapse, are not a trustworthy source of instructions. So it operates *below* the browser entirely:
 
-- **The browser extension** owns every blocking decision — websites, keywords, paths, subreddits. It's the only thing that knows what's on your list.
-- **The local daemon** (`mindgated`) doesn't know or care what's blocked. Its only job is watching the extension's pulse. If the extension goes quiet mid-lock — closed, disabled, browser killed — the daemon closes your browser processes instead of quietly letting protection lapse. And while a lock is active, the daemon itself refuses to stop.
+- **The daemon** (`mindgated`) owns the lock. It's root-owned, systemd-managed, and refuses to stop while a lock is active — killing it means deliberately fighting two independent systemd units (a companion watchdog watches it, and it watches the watchdog back).
+- **The local proxy** enforces the block list for every browser, every profile, incognito included. There is no extension to disable, no "load unpacked" step, no per-profile setup — enforcement doesn't live inside Chrome's permission model at all.
 
-Neither half can undo a lock alone. That's not a bug you'd file — it's the entire product.
+No single piece can be talked out of doing its job. That's not a bug you'd file — it's the entire product.
 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/FrenzyDev-git/MindGate/main/installer/Bootstrap.sh | bash
+curl -fsSL https://raw.githubusercontent.com/FaisBuilds/MindGate/main/installer/Bootstrap.sh | bash
 ```
 
-One command. Clones the repo, builds the daemon from source, wires up systemd + native messaging. First run takes a few minutes — it's compiling Rust dependencies, not hanging.
+One command. Clones the repo, builds the daemon from source, wires up the systemd services, and the daemon installs into the system trust store on first start. First run takes a few minutes — it's compiling Rust dependencies, not hanging.
 
 Don't run scripts you can't read first — reasonable instinct, so here's the manual path:
 
 ```bash
-git clone https://github.com/FrenzyDev-git/MindGate.git
+git clone https://github.com/FaisBuilds/MindGate.git
 cd MindGate
 sudo ./installer/install.sh
 ```
 
 MindGate is open source specifically so a root-owned daemon on your machine doesn't have to be taken on faith. Read `daemon/` before you trust it.
 
-The installer prints one manual step at the end — loading the extension via `chrome://extensions` — since no installer can click that button for you.
-
 ## Features
 
 | | |
 |---|---|
-| 🌐 **Website blocking** | Full domains, subdomains included |
-| 🔑 **Keyword blocking** | Matches URLs *and* live page content, not just the address bar |
+| 🌐 **Website blocking** | Full domains, subdomains included — enforced by the local proxy for every browser and profile |
+| 🔑 **Keyword blocking** | Matches URLs at the proxy layer (rendered page text is honestly out of v2 scope — see `SCOPE-V2.md`) |
 | 📁 **Path blocking** | Block one path under a domain without blocking the whole site (`reddit.com/r/gaming`, not all of Reddit) |
-| 🔒 **Focus Lock** | Timed or forever — the list can't be edited or cleared before it ends |
-| 🛡️ **Daemon-guarded** | Extension goes dark mid-lock → daemon closes your browser rather than let protection lapse |
+| 🔒 **Focus Lock** | Timed (min 15 minutes) or forever — the daemon owns it, persists it across reboots, and refuses to stop while it's active |
 | 🚫 **Stop-resistant** | `mindgate stop` is refused outright while a lock is active |
+| 🛡️ **System-wide** | Incognito, new profiles, new browsers — nothing bypasses a lock by switching context |
 
 ## How a Focus Lock actually holds
 
-1. Lock in the popup — pick a duration, or forever.
-2. The list freezes. No edits, no early unlock, no exceptions.
-3. The daemon is told immediately — not on a polling timer — and it now refuses `stop` too.
-4. Close the browser, disable the extension, whatever you try — the daemon notices and kills the browser process rather than silently letting the block lapse.
-5. Timer hits zero, everything reopens on its own. No new tab, no unlock click, no action from you at all.
+1. `mindgate lock 25min` — pick a duration, or `forever`.
+2. The daemon persists the lock to a root-owned lease file and refuses `stop`, `restart`, and `unlock` until it expires. The block list freezes too — no edits, no early exit, no exceptions.
+3. While the lock is active, the local proxy gates your web traffic. Closing a browser, opening another browser, opening incognito, or using a different profile changes nothing — enforcement is below the browser.
+4. Timer hits zero and the gate clears on its own. No new tab, no unlock click, nothing.
 
-## Screenshots
-
-<table>
-<tr>
-<td width="50%">
-<img src="docs/screenshot-popup.png" alt="MindGate popup showing Focus Lock and rule categories" />
-<br><sub>The popup. Lock controls and rule categories — nothing you don't need, nothing you have to dig for.</sub>
-</td>
-<td width="50%">
-<img src="docs/screenshot-block.png" alt="MindGate block page with quote and countdown" />
-<br><sub>What replaces the site you were trying to reach.</sub>
-</td>
-</tr>
-<tr>
-<td colspan="2">
-<img src="docs/screenshot-doctor.png" alt="mindgate doctor output showing daemon, watchdog, native messaging, and heartbeat all healthy" />
-<br><sub><code>mindgate doctor</code> — every layer checked from the CLI. You don't have to trust the popup's word for it.</sub>
-</td>
-</tr>
-</table>
+The full list of what a lock guarantees — and the honest limitations — live in [`SCOPE-V2.md`](SCOPE-V2.md).
 
 ## CLI reference
 
 ```bash
 mindgate install        # run the installer
-mindgate uninstall      # remove everything, cleanly
+mindgate uninstall      # remove everything, cleanly, including the local root CA
 
-mindgate start           mindgate stop
-mindgate restart         mindgate status
+mindgate lock 25min     # or: forever, 90m, 2h, 3d   (minimum 15 minutes)
+mindgate unlock         # refused with a clear reason if still locked
 
-mindgate doctor          # full health check — daemon, watchdog, heartbeat, native messaging
-mindgate logs            # tail daemon logs
+mindgate status         mindgate doctor
+mindgate logs           mindgate block ls
+
+mindgate block add domain example.com
+mindgate block add path /r/gaming
+mindgate block rm keyword facebook
 ```
 
 `mindgate stop` is the one command in that list that has a mind of its own — it does nothing while a lock is active. That's not a missing feature.
 
 ## FAQ
 
-**Why does the extension need access to all URLs?**
-Because it has to check every page you visit against your block list — a permission scoped to a handful of pre-approved sites would defeat the entire purpose. Full breakdown of every permission and exactly what it's used for: [`PRIVACY.md`](PRIVACY.md).
+**How does it block HTTPS sites?**
+The daemon generates a local root CA on first start and installs it into the system trust store. The proxy terminates HTTPS with per-site certificates signed by that CA, checks the request, and re-encrypts to the real site. Where your data goes — and what is and isn't inspected — is documented down to the source-code level in [`PRIVACY.md`](PRIVACY.md). Because this is a genuine MITM, the honest trade-offs and limitations are stated in [`SCOPE-V2.md`](SCOPE-V2.md) and [`CONTEXT.md`](CONTEXT.md).
 
 **Does it work in Incognito?**
-Not unless you manually flip "Allow in Incognito" for the extension — Chrome doesn't let an extension grant itself that access. This is a documented, deliberate scope boundary, not an oversight: [`SCOPE.md`](SCOPE.md).
+Yes — and that's the point. Enforcement sits below the browser in a local proxy, so incognito windows, extra profiles, and different browsers are all covered by the same lock. This is the core difference from MVP1.
 
 **Can I just uninstall it to get around a lock?**
-Yes, while unlocked. MVP1 is built to make impulsive bypass hard, not to make you unable to ever remove your own software from your own machine. Full boundary list — what's defended against and what isn't — lives in [`SCOPE.md`](SCOPE.md).
+No — while a lock is active, the daemon refuses to stop, and there is nothing to uninstall that would end it. The honest limitation: a determined-enough user with root can always fight their own machine. Full boundary list lives in [`SCOPE-V2.md`](SCOPE-V2.md).
 
 **Does it phone home?**
 No. No server exists to phone home to. No accounts, no analytics, no telemetry — see [`PRIVACY.md`](PRIVACY.md) for the literal source-code-level breakdown.
 
 ## Supported platforms
 
-- **OS:** Linux, systemd-based. Verified hands-on on Linux Mint + XFCE. Expected to work on Arch and other systemd distros — the daemon only depends on `systemctl`, nothing distro-specific — but not yet hands-on tested there.
-- **Browsers:** Google Chrome, verified directly. Brave, Edge, Vivaldi, Opera — same extension APIs, already watched for by the daemon, but not yet hands-on tested.
-- **Not yet supported:** Firefox, non-systemd distros. Full honest scope: [`SCOPE.md`](SCOPE.md).
+- **OS:** Linux, systemd-based. Verified hands-on on Linux Mint + XFCE. Expected to work on Arch and other systemd distros — the daemon only depends on `systemctl`, and the CA install supports both Debian-family (`update-ca-certificates`) and RedHat-family (`update-ca-trust`) systems.
+- **Browsers:** all of them. Since enforcement is a local proxy plus system CA trust, there's no per-browser extension to maintain. Firefox needs one extra manual step (importing the CA into its own cert store) — documented in [`SCOPE-V2.md`](SCOPE-V2.md).
+- **Not yet supported:** non-systemd distros. Full honest scope: [`SCOPE-V2.md`](SCOPE-V2.md).
 
 ## Architecture, in one paragraph
 
-The daemon owns the lock state and enforces the local proxy gate. The CLI is the control surface, and the daemon remains the single authority that refuses shutdown while a lock is active. A companion watchdog and the daemon watch each other, so stopping MindGate means deliberately killing two independent systemd units, not one.
+The daemon owns the lock state and the block list; the local proxy is the enforcement surface, and a network-level fallback (the plan for v2) keeps blocked targets unreachable even if the proxy process is killed. The CLI is the control surface, and the daemon remains the single authority that refuses shutdown while a lock is active. A companion watchdog and the daemon watch each other, so stopping MindGate means deliberately killing two independent systemd units, not one. Implementation details — crate layout, config format, CA specifics, open gaps — live in [`CONTEXT.md`](CONTEXT.md).
 
 ## Contributing
 
-Issues and PRs welcome. Read [`SCOPE.md`](SCOPE.md) before proposing a feature — it's the single source of truth for what MindGate currently promises, so scope doesn't get relitigated in every thread.
+Issues and PRs welcome. Read [`SCOPE-V2.md`](SCOPE-V2.md) before proposing a feature — it's the single source of truth for what MindGate currently promises — and [`CONTEXT.md`](CONTEXT.md) for how it's built so far. Do not edit `SCOPE.md`: it's the frozen record of the shipped MVP1.
 
 ## License
 
@@ -155,5 +137,5 @@ MIT — see [`LICENSE`](LICENSE). Built to be trusted, not just used.
 ---
 
 <div align="center">
-<sub>Not affiliated with Google, Chrome, or any browser vendor. MindGate protects you from yourself — not from a determined attacker with full access to your machine. See <a href="SCOPE.md">SCOPE.md</a> for what's explicitly out of scope.</sub>
+<sub>MindGate protects you from yourself — not from a determined attacker with full access to your machine. See <a href="SCOPE-V2.md">SCOPE-V2.md</a> for what's explicitly out of scope.</sub>
 </div>

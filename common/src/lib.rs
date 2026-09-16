@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::PathBuf;
 
-/// The daemon needs enough time to distinguish a real extension outage from
-/// transient browser and session activity.
+/// The shortest lock MindGate will accept. Anything shorter isn't reliably
+/// enforceable (restarts, clock edges, midnight back-of-envelope math).
 pub const MIN_LOCK_DURATION_MS: u64 = 15 * 60 * 1000;
 
 pub const MIN_LOCK_DURATION_MESSAGE: &str =
@@ -21,7 +21,7 @@ pub fn lock_duration_is_valid(unlock_at: Option<u64>, now_ms: u64) -> bool {
         || unlock_at.is_some_and(|at| at >= now_ms.saturating_add(MIN_LOCK_DURATION_MS))
 }
 
-/// Represents the current lock state of the extension.
+/// Represents the current lock state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LockState {
@@ -44,6 +44,10 @@ pub enum Request {
     Lock { unlock_at: Option<u64> },
     /// Request an unlock. The daemon refuses this while a lease is active.
     Unlock,
+    /// Fetch the current block list.
+    RulesGet,
+    /// Replace the block list. The daemon refuses this while a lock is active.
+    RulesSet { rules: BlockRules },
     /// Instruct the daemon to shut down gracefully (for `mindgate stop`).
     Shutdown,
 }
@@ -60,6 +64,18 @@ pub struct StatusInfo {
     pub lock_state: Option<LockState>,
 }
 
+/// The block-list rule set, exchanged over the wire (CLI <-> daemon).
+/// Mirror of the daemon's persisted config; kept here so the CLI never needs
+/// to import daemon internals.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlockRules {
+    pub domains: Vec<String>,
+    pub paths: Vec<String>,
+    pub keywords: Vec<String>,
+    pub subreddits: Vec<String>,
+}
+
 /// Responses sent from the daemon to the CLI or extension.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "result", content = "data")]
@@ -68,6 +84,7 @@ pub enum Response {
     Pong,
     Version { daemon: String, protocol: u16 },
     Status(StatusInfo),
+    Rules(BlockRules),
     Error { message: String },
 }
 

@@ -5,7 +5,7 @@
 # machine, then hand off to the real installer/install.sh.
 #
 # Usage (what goes on the landing page):
-#   curl -fsSL https://raw.githubusercontent.com/FrenzyDev-git/MindGate/main/installer/Bootstrap.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/FaisBuilds/MindGate/main/installer/Bootstrap.sh | bash
 #
 # Deliberately does NOT need sudo itself — it just clones/updates a repo
 # in the invoking user's own home directory. install.sh is the one that
@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-REPO_URL="https://github.com/FrenzyDev-git/MindGate.git"
+REPO_URL="https://github.com/FaisBuilds/MindGate.git"
 INSTALL_DIR="${HOME}/.mindgate-src"
 
 echo "MindGate installer"
