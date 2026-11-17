@@ -34,6 +34,7 @@ fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_BIN_DIR="/usr/local/bin"
 CONFIG_DIR="/etc/mindgate"
+STATE_DIR="/var/lib/mindgate"
 
 REAL_USER="${SUDO_USER:-$(logname 2>/dev/null || echo root)}"
 REAL_HOME="$(getent passwd "${REAL_USER}" | cut -d: -f6)"
@@ -84,6 +85,25 @@ else
 fi
 # C linker is a system-wide package, so this part is fine to install as
 # root regardless of who ends up running cargo.
+
+if ! command -v nft >/dev/null 2>&1; then
+  echo "  -> nftables is required for system-wide DNS enforcement."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq nftables
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q nftables
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm --needed nftables
+  elif command -v zypper >/dev/null 2>&1; then
+    zypper --non-interactive install nftables
+  else
+    echo "  ✗ nftables is required. Install it, then re-run this installer." >&2
+    exit 1
+  fi
+  echo "  ✓ nftables installed."
+else
+  echo "  ✓ nftables is available."
+fi
 
 # ------------------------------------------------------------------
 # [1.5/6] Runtime dependency check: systemd-logind reachability
@@ -147,6 +167,17 @@ echo "[4/6] Setting up configuration directory (${CONFIG_DIR})..."
 mkdir -p "${CONFIG_DIR}"
 chown root:root "${CONFIG_DIR}"
 chmod 700 "${CONFIG_DIR}"
+install -d -o root -g root -m 755 "${STATE_DIR}"
+
+LEGACY_V2_DIR="${REAL_HOME}/.local/share/mindgate"
+for state_file in blocklist.json v2-lock.json; do
+  if [[ -f "${LEGACY_V2_DIR}/${state_file}" && ! -L "${LEGACY_V2_DIR}/${state_file}" \
+    && ! -e "${STATE_DIR}/${state_file}" ]]; then
+    install -o root -g root -m 644 "${LEGACY_V2_DIR}/${state_file}" \
+      "${STATE_DIR}/${state_file}"
+    echo "  -> Preserved existing v2 ${state_file} in ${STATE_DIR}"
+  fi
+done
 
 REAL_UID="$(id -u "${REAL_USER}")"
 echo "MINDGATE_OWNER_UID=${REAL_UID}" > "${CONFIG_DIR}/owner.env"

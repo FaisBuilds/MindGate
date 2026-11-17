@@ -20,8 +20,8 @@ use crate::lease;
 use crate::AppState;
 use anyhow::{Context, Result};
 use mindgate_common::{
-    lock_duration_is_valid, socket_path, wire, LockState, Request, Response, StatusInfo,
-    MIN_LOCK_DURATION_MESSAGE,
+    load_blocklist, lock_duration_is_valid, read_v2_lock_state, save_blocklist, save_v2_lock,
+    socket_path, wire, LockState, Request, Response, StatusInfo, MIN_LOCK_DURATION_MESSAGE,
 };
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
@@ -186,11 +186,32 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<AppState>) -> Resu
             }
         };
 
+        if requires_root_control(&req) && peer_uid(&stream) != Some(0) {
+            write_response(
+                &mut stream,
+                &Response::Error {
+                    message: "This control needs root access. Re-run the command with sudo.".into(),
+                },
+            )
+            .await?;
+            continue;
+        }
+
         let resp = dispatch(req, &state).await;
         write_response(&mut stream, &resp).await?;
     }
 
     Ok(())
+}
+
+fn requires_root_control(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::V2StartLock { .. }
+            | Request::V2AddRule { .. }
+            | Request::V2RemoveRule { .. }
+            | Request::Shutdown
+    )
 }
 
 async fn dispatch(req: Request, state: &AppState) -> Response {
@@ -240,6 +261,121 @@ async fn dispatch(req: Request, state: &AppState) -> Response {
             protocol: 1,
         },
 
+        Request::V2StartLock { unlock_at_ms } => {
+            let now = now_ms();
+            let max_unlock = now.saturating_add(7 * 24 * 60 * 60 * 1000);
+            if unlock_at_ms <= now || unlock_at_ms > max_unlock {
+                return Response::Error {
+                    message: "A v2 lock must end within the next 7 days.".into(),
+                };
+            }
+            match read_v2_lock_state() {
+                Ok(Some(lock))
+                    if lock.locked && lock.unlock_at_ms.is_none_or(|unlock_at| unlock_at > now) =>
+                {
+                    return Response::Error {
+                        message: "A v2 lock is already active.".into(),
+                    };
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(error = %error, "could not read v2 lock before starting a lock");
+                    return Response::Error {
+                        message: "MindGate could not read its lock state; no new lock was started."
+                            .into(),
+                    };
+                }
+            }
+            match save_v2_lock(unlock_at_ms) {
+                Ok(()) => Response::Ok,
+                Err(error) => {
+                    tracing::error!(error = %error, "could not persist v2 lock");
+                    Response::Error {
+                        message: "MindGate could not save the lock. Check the system state directory and try again.".into(),
+                    }
+                }
+            }
+        }
+        Request::V2AddRule { rule } => {
+            if rule.value.trim().is_empty() {
+                return Response::Error {
+                    message: "A blocklist rule cannot be empty.".into(),
+                };
+            }
+            let mut rules = match load_blocklist() {
+                Ok(rules) => rules,
+                Err(error) => {
+                    tracing::error!(error = %error, "could not read v2 blocklist before adding a rule");
+                    return Response::Error {
+                        message: "MindGate could not read its blocklist; the rule was not added."
+                            .into(),
+                    };
+                }
+            };
+            if !rules.contains(&rule) {
+                rules.push(rule);
+                if let Err(error) = save_blocklist(&rules) {
+                    tracing::error!(error = %error, "could not persist v2 blocklist");
+                    return Response::Error {
+                        message: "MindGate could not save the blocklist. Check the system state directory and try again.".into(),
+                    };
+                }
+            }
+            Response::Ok
+        }
+        Request::V2RemoveRule { rule } => {
+            match read_v2_lock_state() {
+                Ok(Some(lock))
+                    if lock.locked
+                        && lock
+                            .unlock_at_ms
+                            .is_none_or(|unlock_at| unlock_at > now_ms()) =>
+                {
+                    return Response::Error {
+                        message: "Rules cannot be removed while a lock is active.".into(),
+                    };
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(error = %error, "could not read v2 lock before removing a rule");
+                    return Response::Error {
+                        message:
+                            "MindGate could not verify the lock state; the rule was not removed."
+                                .into(),
+                    };
+                }
+            }
+            let mut rules = match load_blocklist() {
+                Ok(rules) => rules,
+                Err(error) => {
+                    tracing::error!(error = %error, "could not read v2 blocklist before removing a rule");
+                    return Response::Error {
+                        message: "MindGate could not read its blocklist; the rule was not removed."
+                            .into(),
+                    };
+                }
+            };
+            rules.retain(|existing| existing != &rule);
+            match save_blocklist(&rules) {
+                Ok(()) => Response::Ok,
+                Err(error) => {
+                    tracing::error!(error = %error, "could not persist v2 blocklist");
+                    Response::Error {
+                        message: "MindGate could not save the updated blocklist. Try again.".into(),
+                    }
+                }
+            }
+        }
+        Request::V2Blocklist => match load_blocklist() {
+            Ok(rules) => Response::V2Blocklist { rules },
+            Err(error) => {
+                tracing::error!(error = %error, "could not read v2 blocklist");
+                Response::Error {
+                    message: "MindGate could not read its blocklist.".into(),
+                }
+            }
+        },
+
         // UPDATED: Intercept Shutdown and reject if locked
         Request::Shutdown => {
             let current_lock = active_lease(state).await;
@@ -268,11 +404,21 @@ async fn build_status(state: &AppState) -> Response {
 
     // UPDATED: Fetch and include the current lock state in the status response
     let lock_state = active_lease(state).await;
+    let v2_lock_state = match read_v2_lock_state() {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to read v2 lock state for daemon status");
+            None
+        }
+    };
+    let v2_enforcement_status = Some(state.enforcement_status.read().await.clone());
 
     Response::Status(StatusInfo {
         daemon_running: true,
         extension_connected,
         lock_state,
+        v2_lock_state,
+        v2_enforcement_status,
     })
 }
 
@@ -304,7 +450,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mindgate_common::LockState;
+    use mindgate_common::{LockState, Rule, RuleKind};
     use tokio::sync::Mutex;
 
     fn test_state() -> AppState {
@@ -314,6 +460,9 @@ mod tests {
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             lock_state: Mutex::new(None),
             lease_path: std::env::temp_dir().join("mindgate-test-lock.json"),
+            enforcement_status: Arc::new(tokio::sync::RwLock::new(
+                mindgate_common::V2EnforcementStatus::default(),
+            )),
         }
     }
 
@@ -343,5 +492,26 @@ mod tests {
         dispatch(Request::ExtensionHeartbeat { lock_state: None }, &state).await;
 
         assert_eq!(*state.lock_state.lock().await, Some(lease));
+    }
+
+    #[test]
+    fn v2_mutation_requests_require_root() {
+        assert!(requires_root_control(&Request::V2StartLock {
+            unlock_at_ms: now_ms() + 60_000
+        }));
+        assert!(requires_root_control(&Request::V2AddRule {
+            rule: Rule {
+                kind: RuleKind::Domain,
+                value: "example.com".into(),
+            }
+        }));
+        assert!(requires_root_control(&Request::V2RemoveRule {
+            rule: Rule {
+                kind: RuleKind::Domain,
+                value: "example.com".into(),
+            }
+        }));
+        assert!(!requires_root_control(&Request::V2Blocklist));
+        assert!(!requires_root_control(&Request::Status));
     }
 }

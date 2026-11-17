@@ -13,7 +13,6 @@ system-lock-resume = { path = "../adapters/system-lock-resume" }
 mindgate-common = { path = "../common" }
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -22,4 +21,6 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 rand_core = { version = "0.6", features = ["std"] }
 libc = "0.2"
-clap = { workspace = true, features = ["derive"] }
+hickory-server = { version = "=0.24.4", default-features = false }
+hickory-resolver = { version = "=0.24.4", default-features = false, features = ["system-config", "tokio-runtime"] }
+async-trait = "0.1"

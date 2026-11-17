@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use mindgate_common::{socket_path, wire, Request, Response};
-use std::path::PathBuf;
+use clap::{Parser, Subcommand, ValueEnum};
+use mindgate_common::{
+    load_blocklist, now_ms, parse_lock_duration, read_v2_lock_state, socket_path, wire, Request,
+    Response, Rule, RuleKind,
+};
+use std::io::{IsTerminal, Write};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -71,6 +74,31 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AddRuleKind {
+    Domain,
+    Path,
+    Keyword,
+}
+
+impl AddRuleKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Domain => "domain",
+            Self::Path => "path",
+            Self::Keyword => "keyword",
+        }
+    }
+
+    fn into_rule_kind(self) -> RuleKind {
+        match self {
+            Self::Domain => RuleKind::Domain,
+            Self::Path => RuleKind::Path,
+            Self::Keyword => RuleKind::Keyword,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Install MindGate (helper for the install script)
@@ -85,17 +113,22 @@ enum Commands {
     Restart,
     /// Check the status of the daemon and extension
     Status,
-    /// Run a comprehensive health check of the MindGate setup
-    Doctor,
+    /// Start a v2 lock for a fixed duration
+    Lock { duration: String },
+    /// Add a rule to the local blocklist
+    Add {
+        thing: String,
+        #[arg(long = "as", value_enum)]
+        kind: Option<AddRuleKind>,
+    },
+    /// Remove a rule from the local blocklist
+    Remove { thing: String },
+    /// Show the current block list
+    Blocklist,
     /// View the daemon logs
     Logs,
-    /// List detected Chromium browser profiles and extension paths
-    Profiles,
-    /// Guide the user through loading the unpacked extension
+    /// Show the minimal v2 system-level setup steps
     Setup,
-    /// Hidden subcommand used by browser extensions to bridge stdio to the daemon socket
-    #[command(name = "nativebridge", hide = true)]
-    NativeBridge,
 }
 
 #[tokio::main]
@@ -123,142 +156,266 @@ async fn main() -> Result<()> {
             enforce_lock_check().await?;
             run_systemctl_command("restart", "mindgated.service").await?;
         }
-        Commands::Status => run_status().await?,
-        Commands::Doctor => run_doctor().await?,
-        Commands::Logs => run_logs().await?,
-        Commands::Profiles => run_profiles()?,
-        Commands::Setup => run_setup()?,
-        Commands::NativeBridge => run_native_bridge().await?,
-    }
-
-    Ok(())
-}
-
-struct BrowserProfile {
-    browser: &'static str,
-    executable: &'static str,
-    extensions_url: &'static str,
-    profile: String,
-    path: PathBuf,
-}
-
-const BROWSER_CONFIGS: &[(&str, &str, &str, &str)] = &[
-    (
-        "Google Chrome",
-        "google-chrome",
-        "chrome://extensions",
-        ".config/google-chrome",
-    ),
-    (
-        "Chromium",
-        "chromium",
-        "chrome://extensions",
-        ".config/chromium",
-    ),
-    (
-        "Brave",
-        "brave-browser",
-        "brave://extensions",
-        ".config/BraveSoftware/Brave-Browser",
-    ),
-];
-
-fn extension_path() -> Result<PathBuf> {
-    let candidates = [
-        std::env::current_dir()?.join("extension"),
-        PathBuf::from("/usr/local/share/mindgate/extension"),
-        PathBuf::from("/usr/share/mindgate/extension"),
-    ];
-    candidates
-        .into_iter()
-        .find(|path| path.join("manifest.json").is_file())
-        .ok_or_else(|| anyhow::anyhow!("MindGate extension folder was not found"))
-}
-
-fn detected_profiles() -> Vec<BrowserProfile> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Vec::new();
-    };
-    let mut profiles = Vec::new();
-    for &(browser, executable, extensions_url, config) in BROWSER_CONFIGS {
-        let root = home.join(config);
-        if !root.is_dir() || which(executable).is_none() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if path.is_dir() && (name == "Default" || name.starts_with("Profile ")) {
-                profiles.push(BrowserProfile {
-                    browser,
-                    executable,
-                    extensions_url,
-                    profile: name,
-                    path,
-                });
+        Commands::Status => {
+            if let Err(_) = run_status().await {
+                print_v2_status()?;
             }
         }
+        Commands::Lock { duration } => run_v2_lock(&duration).await?,
+        Commands::Add { thing, kind } => run_v2_add(&thing, kind).await?,
+        Commands::Remove { thing } => run_v2_remove(&thing).await?,
+        Commands::Blocklist => run_v2_blocklist().await?,
+        Commands::Logs => run_logs().await?,
+        Commands::Setup => run_setup()?,
     }
-    profiles.sort_by(|left, right| left.path.cmp(&right.path));
-    profiles
+
+    Ok(())
 }
 
-fn which(executable: &str) -> Option<PathBuf> {
-    Command::new("which")
-        .arg(executable)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+async fn run_v2_lock(duration: &str) -> Result<()> {
+    let minutes = parse_lock_duration(duration)?;
+    let max_minutes = 7 * 24 * 60;
+    if minutes == 0 || minutes > max_minutes as u64 {
+        anyhow::bail!("v2 locks must be between 1 minute and 7 days");
+    }
+
+    let unlock_at_ms = now_ms() + (minutes * 60 * 1000) as u64;
+    if unsafe { libc::geteuid() } != 0 {
+        return run_as_root(&["lock", duration]).await;
+    }
+    expect_ok(request_daemon(Request::V2StartLock { unlock_at_ms }).await?)?;
+    println!(
+        "{}",
+        theme::bold_amber(&format!(
+            "Lock started for {} minutes; it ends at {}.",
+            minutes, unlock_at_ms
+        ))
+    );
+    Ok(())
 }
 
-fn run_profiles() -> Result<()> {
-    let extension = extension_path()?;
-    let profiles = detected_profiles();
-    if profiles.is_empty() {
-        println!("No installed Google Chrome, Chromium, or Brave profiles were detected.");
+async fn run_v2_add(thing: &str, kind: Option<AddRuleKind>) -> Result<()> {
+    let rule = match kind {
+        Some(kind) => Rule::detect_as(thing, kind.into_rule_kind()),
+        None => Rule::detect(thing),
+    };
+    validate_add_rule(&rule)?;
+
+    if unsafe { libc::geteuid() } != 0 {
+        let mut arguments = vec!["add", thing];
+        if let Some(kind) = kind {
+            arguments.extend(["--as", kind.as_str()]);
+        }
+        return run_as_root(&arguments).await;
+    }
+    let rules = request_blocklist().await?;
+    if rules.contains(&rule) {
+        println!(
+            "{}",
+            theme::warn(&format!(
+                "Rule already present: {} {:?}",
+                rule.value, rule.kind
+            ))
+        );
         return Ok(());
     }
-    println!("MindGate extension folder: {}", extension.display());
-    for profile in profiles {
-        println!("{} / {}", profile.browser, profile.profile);
-        println!("  Browser profile: {}", profile.path.display());
-        println!("  Load unpacked:   {}", extension.display());
+
+    confirm_add_rule(&rule)?;
+    expect_ok(request_daemon(Request::V2AddRule { rule: rule.clone() }).await?)?;
+    println!(
+        "{}",
+        theme::ok(&format!("Added {:?} rule: {}", rule.kind, rule.value))
+    );
+    Ok(())
+}
+
+fn describe_add_rule(rule: &Rule) -> String {
+    match &rule.kind {
+        RuleKind::Domain => format!(
+            "Domain: {} (matches this domain and its subdomains)",
+            rule.value
+        ),
+        RuleKind::Path => format!(
+            "Path: {} (matches this path and paths beneath it in Chromium)",
+            rule.value
+        ),
+        RuleKind::Keyword => format!(
+            "Keyword: {} (matches a whole word or label in a domain name)",
+            rule.value
+        ),
+    }
+}
+
+fn confirm_add_rule(rule: &Rule) -> Result<()> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        anyhow::bail!(
+            "Adding a rule requires interactive confirmation; run `mg add` in a terminal."
+        );
+    }
+
+    print!("Add this rule? {} [y/N] ", describe_add_rule(rule));
+    std::io::stdout()
+        .flush()
+        .context("failed to display confirmation")?;
+    let mut input = String::new();
+    stdin
+        .read_line(&mut input)
+        .context("failed to read confirmation")?;
+    if !confirmation_accepted(&input) {
+        anyhow::bail!("Rule was not added.");
     }
     Ok(())
 }
 
-fn confirm_step(step: u32, instruction: &str) -> Result<()> {
-    println!("\n{}. {}", step, instruction);
-    println!("Press Enter after completing this step (or Ctrl-C to stop).");
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
-    println!("{}", theme::ok(&format!("Step {} confirmed", step)));
+fn confirmation_accepted(input: &str) -> bool {
+    input.trim().eq_ignore_ascii_case("y") || input.trim().eq_ignore_ascii_case("yes")
+}
+
+fn validate_add_rule(rule: &Rule) -> Result<()> {
+    match &rule.kind {
+        RuleKind::Domain if rule.value.is_empty() => {
+            anyhow::bail!("domain rule cannot be empty");
+        }
+        RuleKind::Keyword if rule.value.chars().filter(|ch| !ch.is_whitespace()).count() < 3 => {
+            anyhow::bail!("keywords must contain at least 3 characters");
+        }
+        RuleKind::Path
+            if !rule
+                .value
+                .split_once('/')
+                .is_some_and(|(host, path)| !host.is_empty() && !path.is_empty()) =>
+        {
+            anyhow::bail!("path rules must include a domain and path, such as reddit.com/r/foo");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn run_v2_remove(thing: &str) -> Result<()> {
+    let target = Rule::detect(thing);
+    if unsafe { libc::geteuid() } != 0 {
+        return run_as_root(&["remove", thing]).await;
+    }
+    let rules = request_blocklist().await?;
+    if !rules.contains(&target) {
+        println!(
+            "{}",
+            theme::warn(&format!(
+                "Rule not found: {} {:?}",
+                target.value, target.kind
+            ))
+        );
+        return Ok(());
+    }
+    expect_ok(
+        request_daemon(Request::V2RemoveRule {
+            rule: target.clone(),
+        })
+        .await?,
+    )?;
+    println!(
+        "{}",
+        theme::ok(&format!("Removed {:?} rule: {}", target.kind, target.value))
+    );
+    Ok(())
+}
+
+async fn run_v2_blocklist() -> Result<()> {
+    let rules = request_blocklist().await?;
+    if rules.is_empty() {
+        println!("{}", theme::warn("No rules in the current blocklist."));
+    } else {
+        println!("{}", theme::bold_amber("--- blocklist ---"));
+        for rule in rules {
+            println!("{:?}: {}", rule.kind, rule.value);
+        }
+    }
+    Ok(())
+}
+
+async fn request_blocklist() -> Result<Vec<Rule>> {
+    match request_daemon(Request::V2Blocklist).await? {
+        Response::V2Blocklist { rules } => Ok(rules),
+        Response::Error { message } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("Unexpected response from daemon"),
+    }
+}
+
+async fn request_daemon(request: Request) -> Result<Response> {
+    let path = socket_path();
+    let mut stream = UnixStream::connect(&path).await.with_context(|| {
+        format!(
+            "Could not connect to MindGate at {}. The daemon service is missing or stopped. From the source checkout, install and start it with `sudo ./installer/install.sh`.",
+            path.display()
+        )
+    })?;
+    stream.write_all(&wire::encode(&request)?).await?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > 1024 * 1024 {
+        anyhow::bail!("MindGate returned an oversized response.");
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).await?;
+    wire::decode(&body).context("MindGate returned an invalid response")
+}
+
+fn expect_ok(response: Response) -> Result<()> {
+    match response {
+        Response::Ok => Ok(()),
+        Response::Error { message } => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("Unexpected response from MindGate"),
+    }
+}
+
+async fn run_as_root(arguments: &[&str]) -> Result<()> {
+    let executable = std::env::current_exe().context("could not locate the MindGate executable")?;
+    let status = Command::new("sudo")
+        .arg(executable)
+        .args(arguments)
+        .status()
+        .context("could not start sudo; run this control command with sudo")?;
+    if !status.success() {
+        anyhow::bail!("The elevated MindGate command did not complete successfully.");
+    }
+    Ok(())
+}
+
+fn print_v2_status() -> Result<()> {
+    let blocklist = load_blocklist()?;
+    let lock = read_v2_lock_state()?;
+
+    println!("{}", theme::bold_amber("--- v2 status ---"));
+    match lock {
+        Some(state) if state.locked => {
+            let now = now_ms();
+            match state.unlock_at_ms {
+                Some(unlock_at) if unlock_at > now => {
+                    let remaining = unlock_at.saturating_sub(now);
+                    let mins = remaining / 60_000;
+                    let secs = (remaining % 60_000) / 1000;
+                    println!("{} {}m {}s remaining", theme::err("LOCKED"), mins, secs);
+                }
+                _ => println!("{}", theme::warn("LOCKED (expired or missing end time)")),
+            }
+        }
+        _ => println!("{}", theme::ok("UNLOCKED")),
+    }
+    println!("Rules: {}", blocklist.len());
     Ok(())
 }
 
 fn run_setup() -> Result<()> {
-    let extension = extension_path()?;
-    let profiles = detected_profiles();
-    if profiles.is_empty() {
-        anyhow::bail!("No installed supported Chromium browser profiles were detected.");
-    }
-
-    println!("MindGate setup: load the unpacked extension in each detected profile.");
-    for profile in profiles {
-        println!("\n{} / {}", profile.browser, profile.profile);
-        Command::new(profile.executable)
-            .arg(profile.extensions_url)
-            .spawn()
-            .with_context(|| format!("failed to open {}", profile.extensions_url))?;
-        confirm_step(1, "Enable Developer mode.")?;
-        confirm_step(2, "Click Load unpacked.")?;
-        confirm_step(3, &format!("Select this folder: {}", extension.display()))?;
-        println!("{}", theme::ok("Profile setup confirmed"));
-    }
+    println!("{}", theme::bold_amber("--- MindGate v2 setup ---"));
+    println!("MindGate v2 does not require a per-profile extension install.");
+    println!("The enforcement layer is system-level: DNS + browser policy + firewall rules.");
+    println!("1. Ensure the daemon is installed and enabled: sudo systemctl enable --now mindgated.service");
+    println!("2. Check health: mg status");
+    println!("3. Start a lock: mg lock 2h");
     Ok(())
 }
 
@@ -369,14 +526,68 @@ async fn run_status() -> Result<()> {
                     theme::err("NO")
                 }
             );
+
+            let browsers = [
+                "google-chrome",
+                "chromium",
+                "chromium-browser",
+                "brave-browser",
+                "microsoft-edge",
+            ];
+            let browser_coverage = browsers.iter().any(|browser| {
+                Command::new("which")
+                    .arg(browser)
+                    .output()
+                    .map(|output| output.status.success())
+                    .unwrap_or(false)
+            });
             println!(
-                "Extension Connected: {}",
-                if status.extension_connected {
-                    theme::ok("YES")
+                "Browser Coverage:    {}",
+                if browser_coverage {
+                    theme::ok("Chromium-based browsers detected")
                 } else {
-                    theme::err("NO")
+                    theme::warn("No supported Chromium browser detected")
                 }
             );
+
+            let v2_health = if status.daemon_running {
+                theme::ok("READY")
+            } else {
+                theme::warn("DEGRADED")
+            };
+            println!("Health:              {}", v2_health);
+            if let Some(enforcement) = status.v2_enforcement_status {
+                let dns_mode = match enforcement.dns_mode {
+                    mindgate_common::DnsEnforcementMode::Inactive => "inactive",
+                    mindgate_common::DnsEnforcementMode::Primary => "primary resolver",
+                    mindgate_common::DnsEnforcementMode::StaticFallback => {
+                        "static domain-only fallback"
+                    }
+                    mindgate_common::DnsEnforcementMode::FailOpen => {
+                        "fail-open (normal DNS restored)"
+                    }
+                    mindgate_common::DnsEnforcementMode::Unavailable => "unavailable",
+                };
+                println!(
+                    "DNS Enforcement:     {}",
+                    match enforcement.firewall_active {
+                        Some(true) => theme::ok(dns_mode),
+                        Some(false) if enforcement.active_lock => theme::warn(dns_mode),
+                        Some(false) => theme::dim(dns_mode),
+                        None => theme::warn("firewall state unknown"),
+                    }
+                );
+                println!(
+                    "DNS Firewall:        {}",
+                    match enforcement.firewall_active {
+                        Some(true) => theme::ok("active"),
+                        Some(false) if enforcement.active_lock =>
+                            theme::warn("inactive during lock"),
+                        Some(false) => theme::dim("inactive"),
+                        None => theme::warn("state unknown"),
+                    }
+                );
+            }
 
             if let Some(lock) = status.lock_state {
                 if lock.locked {
@@ -416,143 +627,74 @@ async fn run_status() -> Result<()> {
             } else {
                 println!("Lock Status:         {}", theme::ok("UNLOCKED"));
             }
+
+            if let Some(v2_lock_state) = status.v2_lock_state {
+                if v2_lock_state.locked {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    let remaining_ms = v2_lock_state
+                        .unlock_at_ms
+                        .map(|unlock_at| unlock_at.saturating_sub(now_ms))
+                        .unwrap_or(0);
+                    if remaining_ms > 0 {
+                        println!(
+                            "v2 Lock:            {} {}s remaining",
+                            theme::err("LOCKED"),
+                            remaining_ms / 1000
+                        );
+                    } else {
+                        println!("v2 Lock:            {}", theme::warn("LOCKED (expired)"));
+                    }
+                } else {
+                    println!("v2 Lock:            {}", theme::ok("UNLOCKED"));
+                }
+            }
+
+            let rules = load_blocklist().unwrap_or_default();
+            println!("Rules Loaded:        {}", rules.len());
+            if rules.is_empty() {
+                println!("Blocked Items:      {}", theme::dim("none"));
+            } else {
+                println!("Blocked Items:      {}", theme::bold_amber("loaded"));
+                for rule in rules.iter().take(5) {
+                    println!("  - {:?}: {}", rule.kind, rule.value);
+                }
+                if rules.len() > 5 {
+                    println!("  - ... and {} more", rules.len() - 5);
+                }
+            }
+
+            let enforcement_layers = [
+                ("hosts", std::path::Path::new("/etc/hosts.mindgate")),
+                (
+                    "dns",
+                    std::path::Path::new("/etc/systemd/resolved.conf.d/mindgate-v2.conf"),
+                ),
+                (
+                    "nftables",
+                    std::path::Path::new("/etc/nftables.d/mindgate-v2.nft"),
+                ),
+                (
+                    "chrome policy",
+                    std::path::Path::new("/etc/opt/chrome/policies/managed/mindgate-v2.json"),
+                ),
+            ];
+            let active_layers = enforcement_layers
+                .iter()
+                .filter(|(_, path)| path.exists())
+                .count();
+            println!(
+                "Enforcement Layers:  {} / {} active",
+                active_layers,
+                enforcement_layers.len()
+            );
         }
         Response::Error { message } => anyhow::bail!("{message}"),
         _ => anyhow::bail!("Unexpected response from daemon"),
     }
     Ok(())
-}
-
-async fn run_doctor() -> Result<()> {
-    println!("{}", theme::bold_amber("--- MindGate Doctor ---"));
-
-    let daemon_running = check_systemctl_active("mindgated.service").await;
-    if daemon_running {
-        println!("{}", theme::ok("Daemon running"));
-    } else {
-        println!("{}", theme::err("Daemon not running"));
-    }
-
-    let watchdog_running = check_systemctl_active("mindgate-watchdog.service").await;
-    if watchdog_running {
-        println!("{}", theme::ok("Watchdog running"));
-    } else {
-        println!("{}", theme::warn("Watchdog not running"));
-    }
-
-    let nm_installed = check_native_messaging().await;
-    if nm_installed {
-        println!("{}", theme::ok("Native Messaging installed"));
-    } else {
-        println!("{}", theme::warn("Native Messaging not installed"));
-    }
-
-    let path = socket_path();
-    if let Ok(mut stream) = UnixStream::connect(&path).await {
-        let payload = wire::encode(&Request::Status).unwrap();
-        let _ = stream.write_all(&payload).await;
-        let mut len_buf = [0u8; 4];
-        if stream.read_exact(&mut len_buf).await.is_ok() {
-            let len = u32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            if stream.read_exact(&mut body).await.is_ok() {
-                if let Ok(Response::Status(status)) = wire::decode(&body) {
-                    if status.extension_connected {
-                        println!("{}", theme::ok("Extension connected"));
-                        println!("{}", theme::ok("Heartbeat healthy"));
-                    } else {
-                        println!(
-                            "{}",
-                            theme::warn("Extension connected: NO (Heartbeat missing)")
-                        );
-                    }
-                } else {
-                    println!(
-                        "{}",
-                        theme::warn("Extension connected: NO (Invalid response)")
-                    );
-                }
-            } else {
-                println!("{}", theme::warn("Extension connected: NO (Read error)"));
-            }
-        } else {
-            println!("{}", theme::warn("Extension connected: NO (Read error)"));
-        }
-    } else {
-        println!(
-            "{}",
-            theme::warn("Extension connected: NO (Daemon unreachable)")
-        );
-    }
-
-    let browsers = [
-        "google-chrome",
-        "chromium",
-        "chromium-browser",
-        "brave-browser",
-        "microsoft-edge",
-        "vivaldi",
-        "opera",
-    ];
-    let mut found_browser = false;
-    for browser in browsers {
-        if Command::new("which")
-            .arg(browser)
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            found_browser = true;
-            break;
-        }
-    }
-    if found_browser {
-        println!("{}", theme::ok("Browser detected"));
-    } else {
-        println!("{}", theme::warn("No supported Chromium browser detected"));
-    }
-
-    println!(
-        "{}",
-        theme::warn("Reminder: Ensure 'Allow in Incognito' is enabled in chrome://extensions")
-    );
-    println!(
-        "{}",
-        theme::warn("Reminder: Load extension in all browser profiles you wish to protect")
-    );
-
-    println!(
-        "\n{}",
-        theme::dim("Run `mindgate status` for more details.")
-    );
-    Ok(())
-}
-
-async fn check_systemctl_active(unit: &str) -> bool {
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-async fn check_native_messaging() -> bool {
-    let paths = [
-        "/etc/opt/chrome/native-messaging-hosts/com.mindgate.protector.json",
-        "/etc/chromium/native-messaging-hosts/com.mindgate.protector.json",
-    ];
-    for p in paths {
-        if std::path::Path::new(p).exists() {
-            return true;
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let user_path = std::path::Path::new(&home)
-            .join(".config/google-chrome/NativeMessagingHosts/com.mindgate.protector.json");
-        if user_path.exists() {
-            return true;
-        }
-    }
-    false
 }
 
 async fn run_install() -> Result<()> {
@@ -596,7 +738,7 @@ async fn run_uninstall() -> Result<()> {
 
 async fn run_logs() -> Result<()> {
     let status = Command::new("journalctl")
-        .args(["-u", "mindgated.service", "-f"])
+        .args(["-u", "mindgated.service", "-n", "50", "--no-pager"])
         .status()
         .context("failed to execute journalctl")?;
 
@@ -606,69 +748,34 @@ async fn run_logs() -> Result<()> {
     Ok(())
 }
 
-/// The Native Messaging Bridge Mode. Runs inside browser-spawned processes.
-/// Translates between the browser's native-endian length-prefixed JSON
-/// and the daemon's big-endian wire protocol.
-async fn run_native_bridge() -> Result<()> {
-    let path = socket_path();
-    let socket = UnixStream::connect(&path).await.with_context(|| {
-        format!(
-            "Bridge mode failed to connect to daemon socket at {}",
-            path.display()
-        )
-    })?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let mut stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let (mut rx, mut tx) = socket.into_split();
+    #[test]
+    fn add_accepts_explicit_rule_kind() {
+        let cli = Cli::try_parse_from(["mg", "add", "some words", "--as", "keyword"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Add {
+                kind: Some(AddRuleKind::Keyword),
+                ..
+            }
+        ));
+    }
 
-    let client_to_daemon = async {
-        let mut len_buf = [0u8; 4];
-        loop {
-            if stdin.read_exact(&mut len_buf).await.is_err() {
-                break;
-            }
-            let len = u32::from_ne_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            if stdin.read_exact(&mut body).await.is_err() {
-                break;
-            }
+    #[test]
+    fn add_confirmation_only_accepts_yes() {
+        assert!(confirmation_accepted("y\n"));
+        assert!(confirmation_accepted(" YES "));
+        assert!(!confirmation_accepted("no\n"));
+        assert!(!confirmation_accepted("\n"));
+    }
 
-            if let Ok(request) = serde_json::from_slice::<Request>(&body) {
-                if let Ok(wire_payload) = wire::encode(&request) {
-                    if tx.write_all(&wire_payload).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        anyhow::Ok(())
-    };
-
-    let daemon_to_client = async {
-        let mut len_buf = [0u8; 4];
-        loop {
-            if rx.read_exact(&mut len_buf).await.is_err() {
-                break;
-            }
-            let len = u32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            if rx.read_exact(&mut body).await.is_err() {
-                break;
-            }
-
-            let native_len = (body.len() as u32).to_ne_bytes();
-            if stdout.write_all(&native_len).await.is_err() {
-                break;
-            }
-            if stdout.write_all(&body).await.is_err() {
-                break;
-            }
-            let _ = stdout.flush().await;
-        }
-        anyhow::Ok(())
-    };
-
-    let _ = tokio::try_join!(client_to_daemon, daemon_to_client);
-    Ok(())
+    #[test]
+    fn add_rejects_short_keywords_and_incomplete_paths() {
+        assert!(validate_add_rule(&Rule::detect_as("ab", RuleKind::Keyword)).is_err());
+        assert!(validate_add_rule(&Rule::detect_as("example.com", RuleKind::Path)).is_err());
+        assert!(validate_add_rule(&Rule::detect("r/foo")).is_ok());
+    }
 }

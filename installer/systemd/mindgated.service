@@ -1,7 +1,9 @@
 [Unit]
 Description=MindGate enforcement daemon
 Wants=systemd-logind.service
-After=network.target dbus.service systemd-logind.service
+Wants=network-pre.target
+After=local-fs.target dbus.service systemd-logind.service
+Before=network-pre.target
 
 [Service]
 Type=simple

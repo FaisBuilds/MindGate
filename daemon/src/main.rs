@@ -1,16 +1,19 @@
+mod dns;
+mod enforcement;
 mod guardian;
 mod lease;
 mod self_watch;
 mod server;
 
 use anyhow::Result;
-use mindgate_common::LockState;
+use mindgate_common::{LockState, V2EnforcementStatus};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::Instant;
 use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 /// Shared daemon state.
@@ -34,6 +37,9 @@ pub struct AppState {
 
     /// Root-owned durable lock lease location.
     pub lease_path: std::path::PathBuf,
+
+    /// Current DNS/firewall enforcement health exposed by `mg status`.
+    pub enforcement_status: Arc<RwLock<V2EnforcementStatus>>,
 }
 
 /// Waits for a termination signal (SIGINT or SIGTERM).
@@ -97,6 +103,7 @@ async fn main() -> Result<()> {
         shutting_down: AtomicBool::new(false),
         lock_state: Mutex::new(persisted_lock),
         lease_path,
+        enforcement_status: Arc::new(RwLock::new(V2EnforcementStatus::default())),
     });
 
     // system-lock-resume adapter. Fails safe to "unlocked" on its own
@@ -108,6 +115,7 @@ async fn main() -> Result<()> {
     // Spawn background protection and health tasks
     guardian::spawn(state.clone(), lock_watcher);
     self_watch::spawn();
+    enforcement::spawn(state.enforcement_status.clone());
 
     // Run the Unix Domain Socket server and wait for shutdown
     let server_future = server::run(state.clone());
