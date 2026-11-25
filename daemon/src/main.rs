@@ -1,55 +1,50 @@
+//! `mindgated`: the root-owned MindGate daemon.
+//!
+//! Modes: no argument runs the daemon; `repair` is a one-shot used by the
+//! systemd path unit and the apt hook; `static-dns` is the minimal fallback
+//! resolver, run as a child process so it cannot crash with the main one.
+
+mod blockpage;
 mod dns;
 mod enforcement;
-mod guardian;
-mod lease;
+mod fsutil;
+mod lock;
+mod logbook;
+mod notify;
+mod rules;
 mod self_watch;
 mod server;
 
 use anyhow::Result;
-use mindgate_common::{LockState, V2EnforcementStatus};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::time::Instant;
-use tokio::sync::Mutex;
+use mindgate_common::V2EnforcementStatus;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-/// Shared daemon state.
-///
-/// Per MVP1: The daemon deliberately knows almost nothing.
-/// It only protects the browser extension.
+/// Tests that set MINDGATE_* environment variables take this lock.
+#[cfg(test)]
+pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct AppState {
-    /// Updated whenever the extension sends a heartbeat.
-    pub last_heartbeat: Mutex<Option<Instant>>,
-
-    /// Used by guardian.rs to avoid immediately closing browsers while
-    /// the extension is still starting after boot.
-    pub started_at: Instant,
-
-    /// Prevents the guardian from killing browsers while the daemon is
-    /// intentionally shutting down.
-    pub shutting_down: AtomicBool,
-
-    /// The daemon-owned durable lock lease.
-    pub lock_state: Mutex<Option<LockState>>,
-
-    /// Root-owned durable lock lease location.
-    pub lease_path: std::path::PathBuf,
-
-    /// Current DNS/firewall enforcement health exposed by `mg status`.
     pub enforcement_status: Arc<RwLock<V2EnforcementStatus>>,
+    pub block_page_running: Arc<AtomicBool>,
 }
 
-/// Waits for a termination signal (SIGINT or SIGTERM).
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            enforcement_status: Arc::new(RwLock::new(V2EnforcementStatus::default())),
+            block_page_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 async fn wait_for_shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
         info!("received SIGINT");
     };
-
-    #[cfg(unix)]
     let terminate = async {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(mut sig) => {
@@ -62,10 +57,6 @@ async fn wait_for_shutdown_signal() {
             }
         }
     };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
@@ -74,70 +65,41 @@ async fn wait_for_shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize tracing with RUST_LOG support (e.g., RUST_LOG=debug mindgated)
-    // Defaults to 'info' level if not specified, ideal for systemd journal.
     tracing_subscriber::fmt::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
 
-    info!("MindGate daemon starting...");
-
-    // Initialize shared state
-    let lease_path = lease::state_path();
-    let persisted_lock = match lease::load(&lease_path) {
-        Ok(lock) => lock,
-        Err(error) => {
-            warn!(error = %error, "failed to load durable lock lease; starting without one");
-            None
-        }
-    };
-
-    if persisted_lock.is_some() {
-        info!(path = %lease_path.display(), "restored durable lock lease");
+    match std::env::args().nth(1).as_deref() {
+        Some("repair") => return enforcement::repair_once().await,
+        Some("static-dns") => return dns::run_static_only().await,
+        _ => {}
     }
 
-    let state = Arc::new(AppState {
-        last_heartbeat: Mutex::new(None),
-        started_at: Instant::now(),
-        shutting_down: AtomicBool::new(false),
-        lock_state: Mutex::new(persisted_lock),
-        lease_path,
-        enforcement_status: Arc::new(RwLock::new(V2EnforcementStatus::default())),
-    });
+    info!("MindGate daemon starting...");
+    lock::init();
+    rules::init();
+    logbook::record("daemon", "started", env!("CARGO_PKG_VERSION"));
 
-    // system-lock-resume adapter. Fails safe to "unlocked" on its own
-    // (see adapters/system-lock-resume) — a problem in this adapter
-    // degrades guardian back to its pre-adapter behavior, never to a
-    // new failure mode.
-    let lock_watcher = system_lock_resume::spawn().await;
-
-    // Spawn background protection and health tasks
-    guardian::spawn(state.clone(), lock_watcher);
+    let state = Arc::new(AppState::new());
     self_watch::spawn();
-    enforcement::spawn(state.enforcement_status.clone());
+    enforcement::spawn(state.enforcement_status.clone(), state.block_page_running.clone());
 
-    // Run the Unix Domain Socket server and wait for shutdown
     let server_future = server::run(state.clone());
-    let shutdown_future = wait_for_shutdown_signal();
-
+    notify::ready();
     tokio::select! {
         result = server_future => {
             if let Err(e) = result {
                 warn!("server exited with error: {e}");
+                return Err(e);
             }
         }
-        _ = shutdown_future => {
+        _ = wait_for_shutdown_signal() => {
             info!("MindGate daemon shutting down...");
-            state.shutting_down.store(true, Ordering::Release);
-
-            // Give guardian a brief moment to observe the shutting_down flag
-            // before the process actually exits, preventing accidental browser kills.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-            info!("Shutdown complete.");
+            logbook::record("daemon", "stopped", "received a stop signal");
+            // Persist the remaining time so a restart picks up exactly here.
+            let _ = lock::global().persist();
         }
     }
-
     Ok(())
 }

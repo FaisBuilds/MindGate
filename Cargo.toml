@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["common", "daemon", "cli", "adapters/system-lock-resume", ]
+members = ["common", "daemon", "cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 

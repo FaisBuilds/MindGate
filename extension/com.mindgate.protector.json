@@ -1,9 +1,0 @@
-{
-  "name": "com.mindgate.protector",
-  "description": "MindGate Native Messaging Bridge",
-  "path": "/usr/local/bin/mindgate-bridge.sh",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://gpdnmbmmmlgopipgnddldnihapebjkfn/"
-  ]
-}

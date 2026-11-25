@@ -2,7 +2,7 @@
 //! from the daemon's own side — the mirror image of what the watchdog
 //! script does for `mindgated.service`.
 //!
-//! Per MVP1 Stubbornness: "Daemon and watchdog monitor each other."
+//! Stubbornness: "Daemon and watchdog monitor each other."
 //! Neither `Restart=always` nor a watching companion can restart itself
 //! if IT is the one that gets stopped — a deliberate `systemctl stop`
 //! is honored by systemd, not treated as a crash to recover from.

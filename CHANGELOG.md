@@ -1,63 +1,41 @@
 # Changelog
 
-## [0.1.0] - 2026-09-04
+## [2.0.0]
 
-### MindGate MVP1
-
-First public MVP release of MindGate, a stubborn browser protector for Linux.
+MindGate v2: a system-level, command-line blocker. v1 (the browser extension and its heartbeat daemon) is discontinued and removed; it remains in the git history.
 
 ### Added
 
-- Chromium extension blocking for websites, keywords, paths, and subreddits.
-- Timed and forever focus locks.
-- Automatic rule expiry and restoration of the original blocked URL.
-- Root-owned Rust daemon that protects the extension through heartbeats.
-- Browser shutdown when the extension disappears during an active protection window.
-- Shutdown refusal while a lock is active.
-- Watchdog service that restarts the daemon after a crash.
-- Native Messaging integration between the extension and daemon.
-- `mindgate status`, `mindgate doctor`, `mindgate logs`, and service controls.
-- Linux session lock and suspend detection through systemd-logind over D-Bus.
-- Reconciliation and reconnect handling for dropped D-Bus signals and connections.
-- Startup ordering that waits for D-Bus and systemd-logind.
+- **Domain and subdomain blocking in every app**, via a local DNS resolver. Firewall rules (nftables, IPv4 and IPv6) force all DNS to it and reject DNS-over-TLS; Chromium policy turns off DNS-over-HTTPS.
+- **Path and subreddit rules** in Chromium-based browsers through the browser's own URL blocklist. `mg add r/foo` is a shortcut for `reddit.com/r/foo`.
+- **Keyword rules** (3+ characters, whole word) for domain names and address-bar searches, with an amber block page served from `127.0.0.1`.
+- **Persistent timed locks** (`mg lock 25m`, `2h`, `3d`, `1d12h`, `2w`; up to 7 days). Monotonic clock inside a boot, forward-only wall clock across reboots; clock changes cannot shorten a lock. First lock is a 5-minute trial. Locks of a day or more need a typed end date. No `forever`, no `unlock`.
+- **Tamper repair and logging:** firewall rules, policy files, the blocklist and the lock file are restored and logged. systemd `WatchdogSec` heartbeat, a path unit, a watchdog unit, an apt hook, and `chattr +i` on MindGate's files during a lock.
+- **Fallback resolver** in a separate process (`mindgated static-dns`), then fail-open with a loud log entry.
+- **`mg`** CLI: `add`, `remove`, `blocklist` (+ `export` / `import`), `lock`, `status`, `logs`.
+- **Packaging:** `.deb` (`packaging/build-deb.sh`), signed apt repository script, one-command installer, GitHub Actions for CI and releases. `apt remove` and package upgrades are refused during a lock.
 
-### Reliability fixes
+### Fixed (relative to the v2 work in progress)
 
-- Prevented false browser kills when XFCE/light-locker freezes Chromium during a session lock.
-- Prevented a reboot-time D-Bus race from treating unknown lock state as confirmed unlocked.
-- Added a resume grace period so Chromium can thaw and reconnect its extension heartbeat.
-- Fixed heartbeat timeout drift between the daemon and CLI status reporting.
-- Improved session resolution when the root daemon is outside the graphical session.
+- The resolver panicked on startup with current tokio (blocking sockets were registered); sockets are now non-blocking.
+- A machine without IPv6 loopback could not start the resolver at all and would silently fail open; IPv6 is now best effort.
+- Resolving through the systemd-resolved stub looped back through the firewall redirect; the resolver now asks the real upstream servers.
+- `example.com` matched `example.com.evil.org` and `my-example.com`; domain rules now match whole labels only.
+- Multi-word and separated keywords (`porn hub`, `p-o-r-n`) never matched; they do now.
+- Percent-decoding corrupted non-ASCII text and could panic on odd input.
+- The shared `matching.json` vectors were never executed; they are now a test.
+- The control socket was world-writable and accepted an "owner" UID; it is now root-only, mode 0600.
+- Lock timing used the wall clock and was readable and editable from user space.
+- Chromium path patterns did not ignore trailing slashes.
 
-### Supported and verified
+### Removed
 
-- Linux x86_64 with systemd.
-- Linux Mint with XFCE.
-- Google Chrome.
-- Rust workspace tests pass with `cargo test --workspace`.
+- The browser extension, native messaging, the heartbeat protocol, the browser-killing guardian, the lock lease and the systemd-logind adapter, and `forever` locks.
 
-Brave, Edge, Vivaldi, and Opera are expected to work but are not hands-on verified
-in this release. Firefox, incognito protection without manual permission,
-additional browser profiles, and multi-user protection remain outside MVP1 scope.
+### Known limits
 
-### Upgrade note
+See "Honest limits" in the README. The optional keyword extension was not built (its prototype gate has not passed).
 
-After installing or upgrading, confirm the services with:
+## Earlier
 
-```bash
-mindgate doctor
-systemctl is-active mindgated mindgate-watchdog
-```
-
-A real lock, unlock, suspend/resume, and reboot cycle should be tested on the
-target machine before treating the release as production-grade.
-
-
-## [0.1.1] - 2026-09-08
-
-### Added
-- 15-minute minimum lock duration — shorter locks aren't reliably enforceable and are now rejected with a clear message.
-- New lock lease mechanism (lease.rs) — a more robust handshake between extension and daemon for tracking active locks.
-
-### Known issues
-- Linux session-lock (screen lock/suspend) can still intermittently cause the daemon to misjudge extension state. Fix in progress — do not treat this release as fully resolving that issue.
+0.1.x was the v1 extension-based release.

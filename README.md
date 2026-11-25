@@ -1,159 +1,97 @@
 <div align="center">
 
-<img src="extension/icons/icon128.png" alt="MindGate" width="96" />
-
 # MindGate
 
-**A stubborn browser protector for Linux.**
+**Simple. Stubborn. Local.**
 
-Most focus-blockers ask you to behave. MindGate doesn't ask — it enforces, through a daemon that refuses to shut down while a lock is active, and refuses to let your browser stay open if you try to route around it.
-
-*Protect your future self.*
-
-<br>
+A command-line website blocker for Linux that you cannot talk yourself out of.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-3776AB)](#supported-platforms)
-[![Made with Rust](https://img.shields.io/badge/daemon-Rust-orange)](#architecture-in-one-paragraph)
-[![Chrome Extension](https://img.shields.io/badge/browser-Chromium-4285F4)](#supported-platforms)
-[![Open Source](https://img.shields.io/badge/source-open-success)](#license)
-
-<br>
-
-<img src="docs/mindgate-demo.gif" alt="MindGate demo: locking a site, hitting the block page, and mindgate status proving the lock holds at the daemon level" width="800" />
-
-<sub>Lock it in the popup → try to get past it → the CLI itself confirms the lock is real, not just a UI claim.</sub>
+[![Made with Rust](https://img.shields.io/badge/made%20with-Rust-orange)](#how-it-works)
 
 </div>
 
----
+You add rules (websites, pages, subreddits, keywords), start a timed lock with `mg lock 2h`, and until the timer ends MindGate blocks them: websites in **every app** on the machine, and pages, subreddits and keywords in **Chromium-based browsers** (Chrome, Chromium, Brave, Edge). A root-owned service enforces the lock, a second watchdog restarts it if it dies, and the lock survives reboots.
 
-### Contents
-
-[Why this exists](#why-mindgate-exists) · [Install](#install) · [Features](#features) · [How a lock holds](#how-a-focus-lock-actually-holds) · [Screenshots](#screenshots) · [CLI](#cli-reference) · [FAQ](#faq) · [Platforms](#supported-platforms) · [Architecture](#architecture-in-one-paragraph) · [Contributing](#contributing)
-
----
-
-## Why MindGate exists
-
-Every distraction-blocker has the same design flaw: it's a browser extension, and browser extensions can be disabled in three clicks by the exact same person they're supposed to be protecting. The moment your willpower runs out — which is the only moment that matters — you disable it, and it let you.
-
-MindGate is built on the assumption that you, mid-lapse, are not a trustworthy source of instructions. So it splits itself in two, on purpose, so that no single piece of it can be talked out of doing its job:
-
-- **The browser extension** owns every blocking decision — websites, keywords, paths, subreddits. It's the only thing that knows what's on your list.
-- **The local daemon** (`mindgated`) doesn't know or care what's blocked. Its only job is watching the extension's pulse. If the extension goes quiet mid-lock — closed, disabled, browser killed — the daemon closes your browser processes instead of quietly letting protection lapse. And while a lock is active, the daemon itself refuses to stop.
-
-Neither half can undo a lock alone. That's not a bug you'd file — it's the entire product.
+No account. No telemetry. No root certificate. No TLS interception. Nothing leaves your machine.
 
 ## Install
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/FrenzyDev-git/MindGate/main/installer/Bootstrap.sh | bash
-```
-
-One command. Clones the repo, builds the daemon from source, wires up systemd + native messaging. First run takes a few minutes — it's compiling Rust dependencies, not hanging.
-
-Don't run scripts you can't read first — reasonable instinct, so here's the manual path:
+Debian-family systems (Linux Mint first, also Ubuntu and Debian):
 
 ```bash
-git clone https://github.com/FrenzyDev-git/MindGate.git
-cd MindGate
-sudo ./installer/install.sh
+curl -fsSL https://frenzydev-git.github.io/MindGate/apt/install.sh | sudo bash
 ```
 
-MindGate is open source specifically so a root-owned daemon on your machine doesn't have to be taken on faith. Read `daemon/` before you trust it.
+That adds a signed apt repository and installs the package; afterwards `sudo apt install mindgate` and `apt upgrade` work normally. Prefer to read first? The script is [`packaging/web-install.sh`](packaging/web-install.sh). A plain `.deb` is attached to every [release](../../releases). To build it yourself: `packaging/build-deb.sh`.
 
-The installer prints one manual step at the end — loading the extension via `chrome://extensions` — since no installer can click that button for you.
-
-## Features
-
-| | |
-|---|---|
-| 🌐 **Website blocking** | Full domains, subdomains included |
-| 🔑 **Keyword blocking** | Matches URLs *and* live page content, not just the address bar |
-| 📁 **Path blocking** | Block one path under a domain without blocking the whole site (`reddit.com/r/gaming`, not all of Reddit) |
-| 🔒 **Focus Lock** | Timed or forever — the list can't be edited or cleared before it ends |
-| 🛡️ **Daemon-guarded** | Extension goes dark mid-lock → daemon closes your browser rather than let protection lapse |
-| 🚫 **Stop-resistant** | `mindgate stop` is refused outright while a lock is active |
-
-## How a Focus Lock actually holds
-
-1. Lock in the popup — pick a duration, or forever.
-2. The list freezes. No edits, no early unlock, no exceptions.
-3. The daemon is told immediately — not on a polling timer — and it now refuses `stop` too.
-4. Close the browser, disable the extension, whatever you try — the daemon notices and kills the browser process rather than silently letting the block lapse.
-5. Timer hits zero, everything reopens on its own. No new tab, no unlock click, no action from you at all.
-
-## Screenshots
-
-<table>
-<tr>
-<td width="50%">
-<img src="docs/screenshot-popup.png" alt="MindGate popup showing Focus Lock and rule categories" />
-<br><sub>The popup. Lock controls and rule categories — nothing you don't need, nothing you have to dig for.</sub>
-</td>
-<td width="50%">
-<img src="docs/screenshot-block.png" alt="MindGate block page with quote and countdown" />
-<br><sub>What replaces the site you were trying to reach.</sub>
-</td>
-</tr>
-<tr>
-<td colspan="2">
-<img src="docs/screenshot-doctor.png" alt="mindgate doctor output showing daemon, watchdog, native messaging, and heartbeat all healthy" />
-<br><sub><code>mindgate doctor</code> — every layer checked from the CLI. You don't have to trust the popup's word for it.</sub>
-</td>
-</tr>
-</table>
-
-## CLI reference
+## Use it
 
 ```bash
-mindgate install        # run the installer
-mindgate uninstall      # remove everything, cleanly
-
-mindgate start           mindgate stop
-mindgate restart         mindgate status
-
-mindgate doctor          # full health check — daemon, watchdog, heartbeat, native messaging
-mindgate logs            # tail daemon logs
+mg add example.com          # a website: also www. and every subdomain, in every app
+mg add reddit.com/r/foo     # a page and everything under it (Chromium browsers)
+mg add r/foo                # shortcut for a subreddit
+mg add porn                 # a keyword (at least 3 characters)
+mg blocklist                # what is blocked; also: mg blocklist export / import <file>
+mg lock 5m                  # your first lock is a 5-minute trial
+mg lock 2h                  # then 25m, 2h, 3d, 1d12h, 2w ... up to 7 days
+mg status                   # lock, time left, what is blocked, browsers covered, health
+mg logs                     # blocks and repaired tamper attempts
 ```
 
-`mindgate stop` is the one command in that list that has a mind of its own — it does nothing while a lock is active. That's not a missing feature.
+`mg add` shows what a rule will match and asks before adding it (`--as domain|path|keyword` overrides detection). Locks of a day or more ask you to type the exact end date.
 
-## FAQ
+**The rules of a lock**
 
-**Why does the extension need access to all URLs?**
-Because it has to check every page you visit against your block list — a permission scoped to a handful of pre-approved sites would defeat the entire purpose. Full breakdown of every permission and exactly what it's used for: [`PRIVACY.md`](PRIVACY.md).
+- It ends when its timer ends, and then enforcement stops completely. There is no `forever` and no `unlock`.
+- You can add rules during a lock, never remove them before it ends.
+- Moving the system clock forward or back does not shorten it.
+- `sudo apt remove mindgate` (and upgrading the package) is refused while a lock runs.
 
-**Does it work in Incognito?**
-Not unless you manually flip "Allow in Incognito" for the extension — Chrome doesn't let an extension grant itself that access. This is a documented, deliberate scope boundary, not an oversight: [`SCOPE.md`](SCOPE.md).
+## What blocks what
 
-**Can I just uninstall it to get around a lock?**
-Yes, while unlocked. MVP1 is built to make impulsive bypass hard, not to make you unable to ever remove your own software from your own machine. Full boundary list — what's defended against and what isn't — lives in [`SCOPE.md`](SCOPE.md).
+| Rule | Where it is enforced | You see |
+|---|---|---|
+| Website `example.com` | Local DNS resolver, all apps | "site can't be reached" |
+| Page `site.com/videos`, subreddit `r/foo` | Chromium's own URL blocklist (policy) | the browser's blocked page |
+| Keyword `porn` | DNS (domain names containing it as a whole word, so `sex` does not block `essex.ac.uk`) and address-bar searches | the MindGate amber page for searches |
 
-**Does it phone home?**
-No. No server exists to phone home to. No accounts, no analytics, no telemetry — see [`PRIVACY.md`](PRIVACY.md) for the literal source-code-level breakdown.
+Keyword matching ignores case and treats encoded or separated forms the same (`porn%20hub`, `p-o-r-n`).
+
+### Honest limits
+
+- **Pages, subreddits and keyword searches work in Chromium-based browsers only.** Firefox is covered by the DNS layer (whole websites) and nothing else. In Firefox, `mg add reddit.com` blocks all of Reddit; `mg add r/foo` does not block just that subreddit.
+- **Keywords are not scanned in page text, in a typed address's path, or in in-site search boxes.** The optional offline extension that would catch keywords in any URL or in-site search was *not* built: its prototype gate (works on current Chromium browsers) has not been passed, so v2.0 ships without it, as the scope allows. A whole-word keyword also will not catch a run-together name like `pornhub.org`; add that as a website rule.
+- **Chromium's URL list holds 1,000 entries.** `mg blocklist` warns when you get close. Past the limit, extra websites are still blocked by DNS.
+- **Blocks made silently by the browser's own URL list cannot be logged.** `mg logs` says so.
+- A user who can run `sudo` can always boot a rescue disk. MindGate raises the cost of a weak moment; it is not a defence against a determined root user.
+
+## How it works
+
+One Rust workspace, two binaries: `mg` (the CLI) and `mindgated` (the daemon). See [ARCHITECTURE.md](ARCHITECTURE.md).
+
+- **DNS:** a local resolver on `127.0.0.1:5353`. nftables redirects all outgoing DNS (port 53, IPv4 and IPv6) to it and rejects DNS-over-TLS. Chromium policy turns off DNS-over-HTTPS.
+- **Fallback:** if the resolver fails, a tiny separate process (`mindgated static-dns`) serves a domain-only blocklist. Only if that fails too is normal DNS restored, loudly, so a bug never takes your internet down.
+- **Tamper repair:** deleted firewall rules, browser policy files, the blocklist and the lock file are restored within seconds and logged, never punished. Independent mechanisms with different failure modes: the daemon's 3-second loop, a systemd path unit, the watchdog service, systemd's own watchdog heartbeat, an apt hook, and `chattr +i` on MindGate's files during a lock.
+- **Control:** a root-owned socket (mode 0600) checked by peer UID. No network API. The block-page server listens on `127.0.0.1` only and has no control endpoints.
 
 ## Supported platforms
 
-- **OS:** Linux, systemd-based. Verified hands-on on Linux Mint + XFCE. Expected to work on Arch and other systemd distros — the daemon only depends on `systemctl`, nothing distro-specific — but not yet hands-on tested there.
-- **Browsers:** Google Chrome, verified directly. Brave, Edge, Vivaldi, Opera — same extension APIs, already watched for by the daemon, but not yet hands-on tested.
-- **Not yet supported:** Firefox, non-systemd distros. Full honest scope: [`SCOPE.md`](SCOPE.md).
+Linux with systemd and nftables on x86-64, Debian family first (Linux Mint, Ubuntu, Debian). Chromium-based browsers for page and search rules. Firefox, other distributions' package formats, macOS and Windows are out of scope for v2.0.
 
-## Architecture, in one paragraph
+## Development
 
-The extension (Manifest V3, `declarativeNetRequest` + `webNavigation`) owns every blocking decision and never asks the daemon for permission to block something. The daemon (`mindgated`, Rust) knows almost nothing about *what's* blocked — it only tracks whether the extension is alive, via a heartbeat over native messaging, and whether a lock is active, so it can refuse to stop and can close browsers if the extension vanishes. A companion watchdog and the daemon watch each other, so stopping MindGate means deliberately killing two independent systemd units, not one. Full detail: `ARCHITECTURE.md`.
+```bash
+cargo build --workspace
+cargo test --workspace
+packaging/build-deb.sh          # dist/mindgate_<version>_<arch>.deb
+```
 
-## Contributing
+The daemon honours `MINDGATE_SOCKET`, `MINDGATE_STATE_DIR`, `MINDGATE_LOG`, `MINDGATE_POLICY_DIR`, `MINDGATE_NFTABLES_FILE` and `MINDGATE_NO_CHATTR` so it can be run unprivileged-in-spirit against a scratch directory. `matching.json` holds the shared test vectors for the matcher.
 
-Issues and PRs welcome. Read [`SCOPE.md`](SCOPE.md) before proposing a feature — it's the single source of truth for what MindGate currently promises, so scope doesn't get relitigated in every thread.
+Releases: push a `v*` tag; [`release.yml`](.github/workflows/release.yml) builds the `.deb`, attaches it and publishes the signed apt repository (setup steps are at the top of that file).
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE). Built to be trusted, not just used.
-
----
-
-<div align="center">
-<sub>Not affiliated with Google, Chrome, or any browser vendor. MindGate protects you from yourself — not from a determined attacker with full access to your machine. See <a href="SCOPE.md">SCOPE.md</a> for what's explicitly out of scope.</sub>
-</div>
+MIT. See [LICENSE](LICENSE). Privacy: [PRIVACY.md](PRIVACY.md).

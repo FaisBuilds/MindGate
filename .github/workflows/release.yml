@@ -1,0 +1,40 @@
+name: Release
+# Push a tag like v2.0.0 to build the .deb, attach it to a GitHub release and
+# publish the signed apt repository to GitHub Pages (branch gh-pages, folder apt/).
+#
+# One-time setup:
+#   1. Create a GPG signing key:   gpg --quick-generate-key "MindGate <you@example.com>" rsa4096 sign never
+#   2. Export it:                  gpg --armor --export-secret-keys <KEYID>
+#   3. Repo secrets:               MINDGATE_GPG_PRIVATE_KEY (that armored text), MINDGATE_GPG_KEY_ID
+#   4. Settings > Pages: deploy from branch gh-pages.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y nftables dpkg-dev apt-utils
+      - run: cargo test --workspace --locked
+      - run: packaging/build-deb.sh
+      - name: Import signing key
+        run: echo "${{ secrets.MINDGATE_GPG_PRIVATE_KEY }}" | gpg --batch --import
+      - name: Build signed apt repository
+        env:
+          GPG_KEY_ID: ${{ secrets.MINDGATE_GPG_KEY_ID }}
+        run: packaging/make-apt-repo.sh
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.deb
+      - name: Publish apt repository to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: apt-repo
+          destination_dir: apt
+          keep_files: true

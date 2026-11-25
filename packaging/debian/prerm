@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+case "$1" in
+    remove|purge|deconfigure)
+        # Refused during a lock. There are no endless locks, so this always
+        # ends: wait for the timer.
+        if [ -x /usr/bin/mg ] && /usr/bin/mg is-locked; then
+            echo "mindgate: a lock is running, so MindGate cannot be removed until it ends (see: mg status)." >&2
+            exit 1
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl disable --now mindgate-repair.path mindgate-watchdog.service mindgated.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+exit 0

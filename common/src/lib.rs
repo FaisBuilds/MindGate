@@ -1,120 +1,57 @@
 //! mindgate-common
 //!
-//! Shared types used by the CLI, daemon, and browser extension.
-//! This crate defines the IPC protocol and socket framing.
-//! It deliberately knows nothing about blocking rules.
+//! Shared types and matching logic for the `mg` CLI and the `mindgated`
+//! daemon: the IPC protocol, rule detection and normalisation, the matchers
+//! (domain, path, keyword), duration parsing and the root-owned state files.
 
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::PathBuf;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-/// The daemon needs enough time to distinguish a real extension outage from
-/// transient browser and session activity.
-pub const MIN_LOCK_DURATION_MS: u64 = 15 * 60 * 1000;
+/// Longest lock v2.0 allows.
+pub const MAX_LOCK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// The first lock a fresh install may start is a short trial.
+pub const TRIAL_LOCK_MS: u64 = 5 * 60 * 1000;
+/// Locks of this length or longer need a typed confirmation in the CLI.
+pub const CONFIRM_LOCK_MS: u64 = 24 * 60 * 60 * 1000;
+/// Chromium's URLBlocklist holds at most this many entries.
+pub const CHROMIUM_URL_LIMIT: usize = 1000;
+/// `mg blocklist` warns when the browser URL list passes this many entries.
+pub const CHROMIUM_URL_WARN: usize = 800;
+/// Hard cap on a single IPC frame.
+pub const MAX_FRAME: usize = 1024 * 1024;
 
-pub const MIN_LOCK_DURATION_MESSAGE: &str =
-    "MindGate can't reliably enforce locks under 15 minutes; use a longer duration.";
-
-/// Returns whether a newly-created finite lock meets the minimum duration.
-pub fn lock_duration_is_valid(unlock_at: Option<u64>, now_ms: u64) -> bool {
-    unlock_at.is_none()
-        || unlock_at.is_some_and(|at| at >= now_ms.saturating_add(MIN_LOCK_DURATION_MS))
-}
-
-/// Represents the current lock state of the extension.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LockState {
-    pub locked: bool,
-    /// Milliseconds since epoch. None means locked forever.
-    pub unlock_at: Option<u64>,
-}
-
-/// Requests sent to the daemon via the Unix domain socket.
-/// Note: `content = "args"` was removed to allow the browser extension
-/// to send a flat JSON object: { "cmd": "ExtensionHeartbeat", "lockState": ... }
+/// Requests sent to the daemon over the root-owned Unix socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd")]
 pub enum Request {
-    /// Simple connectivity check from CLI.
     Ping,
-    /// Request daemon version info.
     Version,
-    /// Sent by the browser extension to prove it is alive.
-    ExtensionHeartbeat {
-        #[serde(default, rename = "lockState")]
-        lock_state: Option<LockState>,
-    },
-    /// Request current daemon and extension status (for `mindgate status`/`doctor`).
     Status,
-    /// Create the root-owned v2 timed lock.
-    V2StartLock { unlock_at_ms: u64 },
-    /// Add a rule to the root-owned v2 blocklist.
-    V2AddRule { rule: Rule },
-    /// Remove a rule from the v2 blocklist while unlocked.
-    V2RemoveRule { rule: Rule },
-    /// Return the root-owned v2 blocklist.
-    V2Blocklist,
-    /// Instruct the daemon to shut down gracefully (for `mindgate stop`).
-    Shutdown,
+    /// Start a lock lasting `duration_ms` from now. The daemon uses its own
+    /// monotonic clock, never the caller's wall clock.
+    StartLock { duration_ms: u64 },
+    AddRule { rule: Rule },
+    RemoveRule { rule: Rule },
+    Blocklist,
+    /// Replace nothing, add many (blocklist import). Allowed during a lock.
+    ImportRules { rules: Vec<Rule> },
+    /// Recent log lines, newest last.
+    Logs { max: usize },
 }
 
-/// Status information returned by the daemon.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusInfo {
-    pub daemon_running: bool,
-    pub extension_connected: bool,
-    #[serde(default)]
-    pub lock_state: Option<LockState>,
-    #[serde(default)]
-    pub v2_lock_state: Option<V2LockState>,
-    #[serde(default)]
-    pub v2_enforcement_status: Option<V2EnforcementStatus>,
-}
-
-/// Responses sent from the daemon to the CLI or extension.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "result", content = "data")]
-pub enum Response {
-    Ok,
-    Pong,
-    Version { daemon: String, protocol: u16 },
-    Status(StatusInfo),
-    V2Blocklist { rules: Vec<Rule> },
-    Error { message: String },
-}
-
-/// Returns the path to the Unix domain socket.
-/// Can be overridden via the `MINDGATE_SOCKET` environment variable,
-/// which is useful for testing or non-standard installations.
-pub fn socket_path() -> PathBuf {
-    if let Ok(path) = env::var("MINDGATE_SOCKET") {
-        return PathBuf::from(path);
-    }
-    // Default path for a root/systemd-managed daemon
-    PathBuf::from("/run/mindgate/mindgate.sock")
-}
-
-/// Shared test vectors for the v2 matcher.
-/// The file intentionally lives at the repo root so both the Rust code and the
-/// browser extension can load the same cases without drift.
-pub fn matching_cases() -> serde_json::Value {
-    serde_json::from_str(include_str!("../../matching.json")).expect("matching.json is valid JSON")
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RuleKind {
-    Domain,
-    Keyword,
-    Path,
-}
-
+/// Lock state as reported to clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct V2LockState {
     pub locked: bool,
+    /// Informational wall-clock end time; `remaining_ms` is authoritative.
     pub unlock_at_ms: Option<u64>,
+    #[serde(default)]
+    pub remaining_ms: u64,
+    /// Whether the one-time 5 minute trial has been used.
+    #[serde(default)]
+    pub trial_used: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -134,6 +71,57 @@ pub struct V2EnforcementStatus {
     pub active_lock: bool,
     pub dns_mode: DnsEnforcementMode,
     pub firewall_active: Option<bool>,
+    #[serde(default)]
+    pub browser_policy_active: Option<bool>,
+    #[serde(default)]
+    pub block_page_running: bool,
+    /// Directories that currently hold a MindGate Chromium policy file.
+    #[serde(default)]
+    pub covered_browsers: Vec<String>,
+    #[serde(default)]
+    pub url_entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusInfo {
+    pub daemon_running: bool,
+    pub version: String,
+    pub lock: V2LockState,
+    pub enforcement: V2EnforcementStatus,
+    pub rule_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "result", content = "data")]
+pub enum Response {
+    Ok,
+    Pong,
+    Version { daemon: String, protocol: u16 },
+    Status(StatusInfo),
+    Blocklist { rules: Vec<Rule> },
+    Logs { lines: Vec<String> },
+    Error { message: String },
+}
+
+/// Control socket path (root-owned, mode 0600).
+pub fn socket_path() -> PathBuf {
+    if let Ok(path) = env::var("MINDGATE_SOCKET") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from("/run/mindgate/mindgate.sock")
+}
+
+/// Shared test vectors for the matcher.
+pub fn matching_cases() -> serde_json::Value {
+    serde_json::from_str(include_str!("../../matching.json")).expect("matching.json is valid JSON")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    Domain,
+    Keyword,
+    Path,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -194,14 +182,36 @@ impl Rule {
     }
 }
 
+pub fn state_dir() -> PathBuf {
+    if let Ok(path) = env::var("MINDGATE_STATE_DIR") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from("/var/lib/mindgate")
+}
+
 pub fn default_blocklist_path() -> PathBuf {
     if let Ok(path) = env::var("MINDGATE_BLOCKLIST") {
         return PathBuf::from(path);
     }
-
-    PathBuf::from("/var/lib/mindgate/blocklist.json")
+    state_dir().join("blocklist.json")
 }
 
+pub fn v2_lock_path() -> PathBuf {
+    if let Ok(path) = env::var("MINDGATE_V2_LOCK") {
+        return PathBuf::from(path);
+    }
+    state_dir().join("v2-lock.json")
+}
+
+pub fn log_path() -> PathBuf {
+    if let Ok(path) = env::var("MINDGATE_LOG") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from("/var/log/mindgate/events.log")
+}
+
+/// Read the blocklist file. A missing or empty file is an empty list; a
+/// corrupt file is an error (callers must not treat it as "nothing blocked").
 pub fn load_blocklist() -> anyhow::Result<Vec<Rule>> {
     let path = default_blocklist_path();
     if !path.exists() {
@@ -211,63 +221,34 @@ pub fn load_blocklist() -> anyhow::Result<Vec<Rule>> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    let rules: Vec<Rule> = serde_json::from_slice(&bytes)?;
-    Ok(rules)
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub fn save_blocklist(rules: &[Rule]) -> anyhow::Result<()> {
-    let path = default_blocklist_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    write_root_state(path, &serde_json::to_vec_pretty(rules)?)?;
-    Ok(())
+/// What the on-disk lock file holds. The daemon owns it; the CLI only reads
+/// it as a fallback when the daemon is down.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct LockRecord {
+    pub locked: bool,
+    /// Informational wall-clock end time.
+    pub unlock_at_ms: Option<u64>,
+    /// Time left at the moment of the last checkpoint.
+    #[serde(default)]
+    pub remaining_ms: u64,
+    /// Kernel boot id at checkpoint time.
+    #[serde(default)]
+    pub boot_id: String,
+    /// CLOCK_BOOTTIME (ms) at checkpoint time.
+    #[serde(default)]
+    pub checkpoint_boottime_ms: u64,
+    /// Wall clock (ms) at checkpoint time.
+    #[serde(default)]
+    pub checkpoint_wall_ms: u64,
+    /// The 5 minute trial lock has been used.
+    #[serde(default)]
+    pub trial_used: bool,
 }
 
-pub fn v2_lock_path() -> PathBuf {
-    if let Ok(path) = env::var("MINDGATE_V2_LOCK") {
-        return PathBuf::from(path);
-    }
-    PathBuf::from("/var/lib/mindgate/v2-lock.json")
-}
-
-pub fn save_v2_lock(unlock_at_ms: u64) -> anyhow::Result<()> {
-    let path = v2_lock_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let state = V2LockState {
-        locked: true,
-        unlock_at_ms: Some(unlock_at_ms),
-    };
-    write_root_state(path, &serde_json::to_vec_pretty(&state)?)?;
-    Ok(())
-}
-
-pub fn read_v2_lock_state() -> anyhow::Result<Option<V2LockState>> {
-    let path = v2_lock_path();
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let bytes = std::fs::read(path)?;
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-
-    let state: V2LockState = serde_json::from_slice(&bytes)?;
-    Ok(Some(state))
-}
-
-pub fn clear_v2_lock() -> anyhow::Result<()> {
-    let path = v2_lock_path();
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-pub fn read_v2_lock() -> anyhow::Result<Option<serde_json::Value>> {
+pub fn read_lock_record() -> anyhow::Result<Option<LockRecord>> {
     let path = v2_lock_path();
     if !path.exists() {
         return Ok(None);
@@ -279,18 +260,20 @@ pub fn read_v2_lock() -> anyhow::Result<Option<serde_json::Value>> {
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
-fn write_root_state(path: PathBuf, bytes: &[u8]) -> anyhow::Result<()> {
+/// Atomic root-state write: temp file, fsync, rename.
+pub fn write_root_state(path: PathBuf, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        if parent == std::path::Path::new("/var/lib/mindgate") {
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))?;
-        }
     }
-
     let temp_path = path.with_extension("tmp");
-    std::fs::write(&temp_path, bytes)?;
+    {
+        let mut file = std::fs::File::create(&temp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
     std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o644))?;
     std::fs::rename(temp_path, path)?;
     Ok(())
@@ -362,58 +345,84 @@ pub fn normalize_text(value: &str) -> String {
 }
 
 /// Common domain matching logic used by the v2 matcher.
-/// A domain rule like `example.com` also matches subdomains such as `a.example.com`.
+/// A domain rule like `example.com` matches `example.com` and any subdomain
+/// such as `a.example.com`, on whole-label boundaries only: it does not match
+/// `notexample.com`, `my-example.com` or `example.com.evil.org`.
 pub fn domain_matches(rule: &str, host: &str) -> bool {
-    let rule_normalized = normalize_text(rule);
-    let host_normalized = normalize_text(host);
-
-    let rule_tokens = rule_normalized
-        .split_whitespace()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    let host_tokens = host_normalized
-        .split_whitespace()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-
-    if rule_tokens.is_empty() || host_tokens.is_empty() {
+    let rule = bare_host(rule);
+    let host = bare_host(host);
+    if rule.is_empty() || host.is_empty() {
         return false;
     }
-
-    let min_len = rule_tokens.len();
-    if host_tokens.len() < min_len {
-        return false;
-    }
-
-    host_tokens
-        .windows(min_len)
-        .any(|window| window == rule_tokens)
+    host_matches(&rule, &host)
 }
 
-/// Whole-word-wide keyword matching by default; substring mode is opt-in for the
-/// future v2 CLI, but this helper keeps the core logic explicit and testable.
+/// Lowercase host without scheme, port, path, credentials, trailing dot or `www.`.
+fn bare_host(input: &str) -> String {
+    let lowered = input.trim().to_ascii_lowercase();
+    let no_scheme = lowered.split("://").last().unwrap_or(&lowered);
+    let authority = no_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let no_user = authority.rsplit('@').next().unwrap_or(authority);
+    let no_port = match no_user.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => no_user,
+    };
+    no_port
+        .trim_matches('.')
+        .trim_start_matches("www.")
+        .to_string()
+}
+
+/// Keyword matching. By default a keyword matches only as a whole word (or a
+/// whole run of words) after normalization, so `sex` does not match `essex`.
+/// Separated forms are treated the same as joined forms: the keyword `porn`
+/// matches `p-o-r-n` and `porn%20hub` matches `pornhub`, because a run of
+/// adjacent tokens whose concatenation equals the keyword also matches.
+/// `substring` mode is opt-in and matches inside tokens.
 pub fn keyword_matches(keyword: &str, text: &str, substring: bool) -> bool {
     let normalized_keyword = normalize_text(keyword);
     if normalized_keyword.is_empty() {
         return false;
     }
+    let keyword_tokens: Vec<&str> = normalized_keyword.split_whitespace().collect();
+    let compact_keyword: String = keyword_tokens.concat();
 
     let normalized_text = normalize_text(text);
-    let tokens = normalized_text
-        .split_whitespace()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
+    let tokens: Vec<&str> = normalized_text.split_whitespace().collect();
     if tokens.is_empty() {
         return false;
     }
 
-    if substring {
-        return tokens
-            .iter()
-            .any(|token| token.contains(&normalized_keyword));
+    if substring && tokens.iter().any(|token| token.contains(&compact_keyword)) {
+        return true;
     }
 
-    tokens.iter().any(|token| *token == normalized_keyword)
+    // Exact token sequence ("porn hub" in "free porn hub videos").
+    if tokens
+        .windows(keyword_tokens.len())
+        .any(|window| window == keyword_tokens.as_slice())
+    {
+        return true;
+    }
+
+    // Runs of adjacent tokens that spell the keyword once joined
+    // ("p o r n", "porn hub" vs "pornhub").
+    for start in 0..tokens.len() {
+        let mut joined = String::new();
+        for token in &tokens[start..] {
+            joined.push_str(token);
+            if joined.len() >= compact_keyword.len() {
+                break;
+            }
+            if !compact_keyword.starts_with(&joined) {
+                break;
+            }
+        }
+        if joined == compact_keyword {
+            return true;
+        }
+    }
+    false
 }
 
 /// Path rule matching for v2 rules such as `reddit.com/r/foo`.
@@ -534,25 +543,22 @@ fn canonicalize_domain(input: &str) -> String {
 
 fn decode_percent_chunks(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = &input[index + 1..index + 3];
-            match u8::from_str_radix(hex, 16) {
-                Ok(value) => {
-                    let ch = value as char;
-                    out.push(ch);
-                    index += 3;
-                    continue;
-                }
-                Err(_) => {}
+            let hi = (bytes[index + 1] as char).to_digit(16);
+            let lo = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                index += 3;
+                continue;
             }
         }
-        out.push(bytes[index] as char);
+        out.push(bytes[index]);
         index += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn parse_lock_duration(value: &str) -> anyhow::Result<u64> {
@@ -561,7 +567,7 @@ pub fn parse_lock_duration(value: &str) -> anyhow::Result<u64> {
         anyhow::bail!("empty duration");
     }
     if input.eq_ignore_ascii_case("forever") {
-        return Ok(0);
+        anyhow::bail!("There is no `forever` lock. Every MindGate lock ends; pick a time such as 2h or 3d.");
     }
 
     let mut total_minutes = 0u64;
@@ -586,7 +592,9 @@ pub fn parse_lock_duration(value: &str) -> anyhow::Result<u64> {
             anyhow::bail!("invalid duration: {value}");
         }
 
-        total_minutes += duration_to_minutes(amount, &unit_start)?;
+        total_minutes = total_minutes
+            .checked_add(duration_to_minutes(amount, &unit_start)?)
+            .ok_or_else(|| anyhow::anyhow!("duration is too long: {value}"))?;
         let consumed = digits.len() + unit_start.len();
         remaining = &remaining[consumed..];
     }
@@ -596,13 +604,55 @@ pub fn parse_lock_duration(value: &str) -> anyhow::Result<u64> {
 
 fn duration_to_minutes(value: u64, unit: &str) -> anyhow::Result<u64> {
     let unit = unit.to_ascii_lowercase();
-    match unit.as_str() {
-        "m" | "min" | "mins" | "minute" | "minutes" => Ok(value),
-        "h" | "hr" | "hrs" | "hour" | "hours" => Ok(value * 60),
-        "d" | "day" | "days" => Ok(value * 60 * 24),
-        "w" | "week" | "weeks" => Ok(value * 60 * 24 * 7),
-        "mo" | "month" | "months" => Ok(value * 60 * 24 * 30),
-        _ => anyhow::bail!("unsupported duration unit: {unit}"),
+    let per_unit: u64 = match unit.as_str() {
+        "m" | "min" | "mins" | "minute" | "minutes" => 1,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 60,
+        "d" | "day" | "days" => 60 * 24,
+        "w" | "week" | "weeks" => 60 * 24 * 7,
+        "mo" | "month" | "months" => 60 * 24 * 30,
+        _ => anyhow::bail!("unsupported duration unit `{unit}`; use m, h, d or w (for example 25m, 2h, 1d12h)"),
+    };
+    value
+        .checked_mul(per_unit)
+        .ok_or_else(|| anyhow::anyhow!("duration is too long"))
+}
+
+/// `YYYY-MM-DD HH:MM:SS` in UTC for a Unix time in milliseconds.
+pub fn format_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Human duration such as `1d 2h 5m` or `45s`.
+pub fn format_duration_ms(ms: u64) -> String {
+    let total = ms / 1000;
+    let (d, h, m, s) = (total / 86_400, (total % 86_400) / 3600, (total % 3600) / 60, total % 60);
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m {s}s")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
     }
 }
 
@@ -634,12 +684,12 @@ mod tests {
 
     #[test]
     fn wire_roundtrip() {
-        let req = Request::ExtensionHeartbeat { lock_state: None };
+        let req = Request::StartLock { duration_ms: 5000 };
         let bytes = wire::encode(&req).unwrap();
         let decoded: Request = wire::decode(&bytes[4..]).unwrap();
 
         match decoded {
-            Request::ExtensionHeartbeat { lock_state: None } => {}
+            Request::StartLock { duration_ms: 5000 } => {}
             _ => panic!("wrong variant"),
         }
     }
@@ -696,13 +746,90 @@ mod tests {
     }
 
     #[test]
-    fn matching_json_vectors_are_valid() {
+    fn matching_json_vectors_pass() {
         let document = matching_cases();
-        let items = document
-            .get("cases")
-            .and_then(|cases| cases.as_array())
-            .unwrap();
+        let items = document["cases"].as_array().unwrap();
         assert!(!items.is_empty());
+        for case in items {
+            let name = case["name"].as_str().unwrap();
+            if let Some(expected) = case.get("normalized") {
+                assert_eq!(
+                    normalize_text(case["value"].as_str().unwrap()),
+                    expected.as_str().unwrap(),
+                    "{name}"
+                );
+            } else if let Some(minutes) = case.get("minutes") {
+                assert_eq!(
+                    parse_lock_duration(case["value"].as_str().unwrap()).unwrap(),
+                    minutes.as_u64().unwrap(),
+                    "{name}"
+                );
+            } else if let Some(url) = case.get("url") {
+                assert_eq!(
+                    path_matches(case["rule"].as_str().unwrap(), url.as_str().unwrap()),
+                    case["matches"].as_bool().unwrap(),
+                    "{name}"
+                );
+            } else if let Some(host) = case.get("host") {
+                let rule = case["rule"].as_str().unwrap();
+                let host = host.as_str().unwrap();
+                let got = if rule.contains('.') {
+                    domain_matches(rule, host)
+                } else {
+                    keyword_matches(rule, host, false)
+                };
+                assert_eq!(got, case["matches"].as_bool().unwrap(), "{name}");
+            } else {
+                panic!("unrecognised vector {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn domain_match_respects_label_boundaries() {
+        assert!(!domain_matches("example.com", "notexample.com"));
+        assert!(!domain_matches("example.com", "my-example.com"));
+        assert!(!domain_matches("example.com", "example.com.evil.org"));
+        assert!(domain_matches("example.com", "a.b.example.com."));
+        assert!(domain_matches("https://www.example.com/x", "EXAMPLE.com"));
+    }
+
+    #[test]
+    fn keyword_matches_separated_and_joined_forms() {
+        assert!(keyword_matches("porn", "p-o-r-n", false));
+        assert!(keyword_matches("porn", "search?q=porn%20hub", false));
+        assert!(keyword_matches("pornhub", "porn%20hub", false));
+        assert!(keyword_matches("porn hub", "pornhub.com", false));
+        assert!(keyword_matches("porn", "PORN", false));
+        assert!(keyword_matches("sex", "sex-videos.example", false));
+        assert!(!keyword_matches("sex", "essex.ac.uk", false));
+        assert!(!keyword_matches("sex", "sussex.ac.uk", false));
+        assert!(keyword_matches("sex", "sussex.ac.uk", true));
+    }
+
+    #[test]
+    fn percent_decoding_is_utf8_safe() {
+        assert_eq!(normalize_text("caf%C3%A9"), "cafe");
+        assert_eq!(normalize_text("100%"), "100");
+        assert_eq!(normalize_text("%"), "");
+        assert_eq!(normalize_text("a%2"), "a 2");
+    }
+
+    #[test]
+    fn utc_formatting() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00:00");
+        assert_eq!(format_utc(1_700_000_000_000), "2023-11-14 22:13:20");
+        assert_eq!(format_duration_ms(90_061_000), "1d 1h 1m");
+        assert_eq!(format_duration_ms(45_000), "45s");
+    }
+
+    #[test]
+    fn forever_and_overflow_are_rejected() {
+        assert!(parse_lock_duration("forever").is_err());
+        assert!(parse_lock_duration("99999999999999999999d").is_err());
+        assert!(parse_lock_duration("18446744073709551615w").is_err());
+        assert!(parse_lock_duration("5x").is_err());
+        assert!(parse_lock_duration("").is_err());
     }
 
     #[test]

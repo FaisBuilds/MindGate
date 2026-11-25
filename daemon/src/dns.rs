@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hickory_resolver::TokioAsyncResolver;
 use hickory_server::authority::MessageResponseBuilder;
 use hickory_server::proto::op::{Header, Message, MessageType, OpCode, Query, ResponseCode};
@@ -6,10 +6,10 @@ use hickory_server::proto::rr::{Name, Record, RecordType};
 use hickory_server::server::{
     Request, RequestHandler, ResponseHandler, ResponseInfo, ServerFuture,
 };
-use mindgate_common::{
-    domain_matches, keyword_matches, load_blocklist, now_ms, read_v2_lock_state, RuleKind,
-};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use crate::{logbook, rules};
+use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use tokio::sync::RwLock;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -38,6 +38,15 @@ pub fn nft_rules(resolver_port: u16) -> String {
     )
 }
 
+/// Does `nft list table inet mindgate` output contain every rule we install
+/// for `port`? (nft normalises spacing, so match the parts.)
+pub fn ruleset_is_current(listing: &str, port: u16) -> bool {
+    let compact: String = listing.split_whitespace().collect::<Vec<_>>().join(" ");
+    compact.contains(&format!("udp dport 53 redirect to :{port}"))
+        && compact.contains(&format!("tcp dport 53 redirect to :{port}"))
+        && compact.contains("tcp dport 853 reject")
+}
+
 #[derive(Clone)]
 pub struct ResolverHealth {
     primary_tasks: Arc<AtomicUsize>,
@@ -45,6 +54,15 @@ pub struct ResolverHealth {
 }
 
 impl ResolverHealth {
+    /// Health handle for a resolver running in another process (the
+    /// one-shot repair): only the live probe decides.
+    pub fn external() -> Self {
+        Self {
+            primary_tasks: Arc::new(AtomicUsize::new(1)),
+            fallback_tasks: Arc::new(AtomicUsize::new(1)),
+        }
+    }
+
     pub fn primary_running(&self) -> bool {
         self.primary_tasks.load(Ordering::Acquire) == 1
     }
@@ -62,16 +80,70 @@ impl ResolverHealth {
     }
 }
 
+/// Name servers listed in a resolv.conf-style text, loopback ones removed
+/// (a loopback upstream is the systemd-resolved stub or ourselves, and
+/// asking either would loop back through the firewall redirect).
+pub fn parse_nameservers(text: &str) -> Vec<IpAddr> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line.strip_prefix("nameserver")?;
+            rest.trim().split('%').next()?.parse::<IpAddr>().ok()
+        })
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .collect()
+}
+
+/// The real upstream resolvers: /etc/resolv.conf unless it only points at
+/// the local stub, in which case systemd-resolved's own upstream list.
+fn upstream_ips() -> Vec<IpAddr> {
+    for path in [
+        "/etc/resolv.conf",
+        "/run/systemd/resolve/resolv.conf",
+        "/run/NetworkManager/no-stub-resolv.conf",
+    ] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let ips = parse_nameservers(&text);
+            if !ips.is_empty() {
+                return ips;
+            }
+        }
+    }
+    tracing::warn!("no upstream DNS server found; falling back to Quad9");
+    vec![IpAddr::from([9, 9, 9, 9]), IpAddr::from([149, 112, 112, 112])]
+}
+
+fn build_resolver(ips: &[IpAddr]) -> TokioAsyncResolver {
+    let group = NameServerConfigGroup::from_ips_clear(ips, 53, true);
+    let mut opts = ResolverOpts::default();
+    opts.timeout = Duration::from_secs(3);
+    opts.attempts = 2;
+    TokioAsyncResolver::tokio(ResolverConfig::from_parts(None, vec![], group), opts)
+}
+
 #[derive(Clone)]
 struct BlockHandler {
     static_only: bool,
-    resolver: TokioAsyncResolver,
+    resolver: Arc<RwLock<TokioAsyncResolver>>,
 }
 
 impl BlockHandler {
     fn new(static_only: bool) -> Result<Self> {
-        let resolver = TokioAsyncResolver::tokio_from_system_conf()
-            .context("could not initialize the system DNS upstream configuration")?;
+        let ips = upstream_ips();
+        let resolver = Arc::new(RwLock::new(build_resolver(&ips)));
+        // Follow network changes (Wi-Fi, VPN) by re-reading the upstream list.
+        let shared = resolver.clone();
+        tokio::spawn(async move {
+            let mut current = ips;
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                let latest = upstream_ips();
+                if latest != current {
+                    *shared.write().await = build_resolver(&latest);
+                    current = latest;
+                }
+            }
+        });
         Ok(Self {
             static_only,
             resolver,
@@ -97,53 +169,64 @@ impl RequestHandler for BlockHandler {
             return send_no_records(request, response_handle, ResponseCode::NotImp).await;
         }
         if query_name == "mindgate-health.invalid" {
-            let response_code = if blocked_name(&query_name, self.static_only).is_ok() {
-                ResponseCode::NoError
-            } else {
-                ResponseCode::ServFail
-            };
-            return send_no_records(request, response_handle, response_code).await;
+            return send_no_records(request, response_handle, ResponseCode::NoError).await;
         }
 
-        match blocked_name(&query_name, self.static_only) {
-            Ok(true) => send_no_records(request, response_handle, ResponseCode::NXDomain).await,
-            Ok(false) => match self
-                .resolver
-                .lookup(query.name().clone(), query.query_type())
-                .await
-            {
-                Ok(lookup) => {
-                    let mut header = Header::response_from_request(request.header());
-                    header.set_recursion_available(true);
-                    let response_info = ResponseInfo::from(header.clone());
-                    let mut builder = MessageResponseBuilder::from_message_request(request);
-                    if let Some(edns) = request.edns() {
-                        builder.edns(edns.clone());
-                    }
-                    let no_records = std::iter::empty::<&Record>();
-                    let response = builder.build(
-                        header,
-                        lookup.record_iter(),
-                        no_records,
-                        std::iter::empty(),
-                        std::iter::empty(),
-                    );
-                    match response_handle.send_response(response).await {
-                        Ok(info) => info,
-                        Err(error) => {
-                            tracing::debug!(error = %error, "could not send DNS response");
-                            response_info
-                        }
+        let matched = if self.static_only {
+            static_list_matches(&query_name)
+        } else {
+            rules::match_name(&query_name, false)
+        };
+        if let Some(rule) = matched {
+            let layer = if self.static_only { "dns-static" } else { "dns" };
+            logbook::record_deduped(
+                &format!("{layer}:{query_name}"),
+                layer,
+                "block",
+                &format!("{query_name} matched {:?} rule `{}`", rule.kind, rule.value),
+            );
+            return send_no_records(request, response_handle, ResponseCode::NXDomain).await;
+        }
+
+        let lookup = self
+            .resolver
+            .read()
+            .await
+            .lookup(query.name().clone(), query.query_type())
+            .await;
+        match lookup {
+            Ok(lookup) => {
+                let mut header = Header::response_from_request(request.header());
+                header.set_recursion_available(true);
+                let response_info = ResponseInfo::from(header.clone());
+                let mut builder = MessageResponseBuilder::from_message_request(request);
+                if let Some(edns) = request.edns() {
+                    builder.edns(edns.clone());
+                }
+                let response = builder.build(
+                    header,
+                    lookup.record_iter(),
+                    std::iter::empty::<&Record>(),
+                    std::iter::empty(),
+                    std::iter::empty(),
+                );
+                match response_handle.send_response(response).await {
+                    Ok(info) => info,
+                    Err(error) => {
+                        tracing::debug!(error = %error, "could not send DNS response");
+                        response_info
                     }
                 }
-                Err(_) => {
-                    tracing::warn!("DNS upstream lookup failed");
-                    send_no_records(request, response_handle, ResponseCode::ServFail).await
-                }
-            },
+            }
             Err(error) => {
-                tracing::error!(error = %error, "DNS blocklist state is unavailable");
-                send_no_records(request, response_handle, ResponseCode::ServFail).await
+                use hickory_resolver::error::ResolveErrorKind;
+                // A genuine "no such name / no records" answer is passed on
+                // as such; only transport failures become SERVFAIL.
+                let code = match error.kind() {
+                    ResolveErrorKind::NoRecordsFound { response_code, .. } => *response_code,
+                    _ => ResponseCode::ServFail,
+                };
+                send_no_records(request, response_handle, code).await
             }
         }
     }
@@ -174,41 +257,77 @@ async fn send_no_records<R: ResponseHandler>(
     }
 }
 
-fn blocked_name(name: &str, static_only: bool) -> Result<bool> {
-    let lock = read_v2_lock_state().context("failed to read the v2 lock state")?;
-    let active = lock.is_some_and(|state| {
-        state.locked
-            && state
-                .unlock_at_ms
-                .is_none_or(|unlock_at| unlock_at > now_ms())
-    });
-    if !active {
-        return Ok(false);
-    }
-
-    let rules = load_blocklist().context("failed to read the v2 blocklist")?;
-    Ok(rules
-        .iter()
-        .any(|rule| rule_matches_name(rule, name, static_only)))
+/// File the daemon keeps up to date with the blocked domains (one per line,
+/// empty when no lock runs). The fallback resolver reads only this file, so
+/// the part that can crash is tiny and shares nothing with the main one.
+pub fn static_list_path() -> std::path::PathBuf {
+    mindgate_common::state_dir().join("static-blocklist.txt")
 }
 
-fn rule_matches_name(rule: &mindgate_common::Rule, name: &str, static_only: bool) -> bool {
-    match rule.kind {
-        RuleKind::Domain => domain_matches(&rule.value, name),
-        RuleKind::Keyword if !static_only => keyword_matches(&rule.value, name, false),
-        RuleKind::Keyword | RuleKind::Path => false,
+fn static_list_matches(name: &str) -> Option<mindgate_common::Rule> {
+    let text = std::fs::read_to_string(static_list_path()).ok()?;
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .find(|domain| mindgate_common::domain_matches(domain, name))
+        .map(|domain| mindgate_common::Rule {
+            kind: mindgate_common::RuleKind::Domain,
+            value: domain.to_string(),
+        })
+}
+
+/// Domains the fallback resolver should block right now.
+pub fn static_list_text(domains: &[String]) -> String {
+    domains.join("\n") + if domains.is_empty() { "" } else { "\n" }
+}
+
+/// Entry point of `mindgated static-dns`: the fallback resolver as its own
+/// process. Dies with its parent.
+pub async fn run_static_only() -> Result<()> {
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    let running = Arc::new(AtomicUsize::new(0));
+    start_mode(FALLBACK_PORT, true, running.clone());
+    if running.load(Ordering::Acquire) != 1 {
+        anyhow::bail!("the fallback resolver could not start");
     }
+    std::future::pending::<()>().await;
+    Ok(())
 }
 
 pub fn spawn() -> ResolverHealth {
     let primary_tasks = Arc::new(AtomicUsize::new(0));
     let fallback_tasks = Arc::new(AtomicUsize::new(0));
     start_mode(PRIMARY_PORT, false, primary_tasks.clone());
-    start_mode(FALLBACK_PORT, true, fallback_tasks.clone());
+    supervise_fallback(fallback_tasks.clone());
     ResolverHealth {
         primary_tasks,
         fallback_tasks,
     }
+}
+
+/// Run the fallback resolver as a child process and restart it if it dies.
+fn supervise_fallback(alive: Arc<AtomicUsize>) {
+    tokio::spawn(async move {
+        loop {
+            let exe = std::env::current_exe().unwrap_or_else(|_| "mindgated".into());
+            match tokio::process::Command::new(exe)
+                .arg("static-dns")
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(mut child) => {
+                    alive.store(1, Ordering::Release);
+                    let status = child.wait().await;
+                    alive.store(0, Ordering::Release);
+                    tracing::error!(?status, "static fallback resolver exited; restarting");
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, "could not start the static fallback resolver");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
 }
 
 fn start_mode(port: u16, static_only: bool, task_count: Arc<AtomicUsize>) {
@@ -221,30 +340,38 @@ fn start_mode(port: u16, static_only: bool, task_count: Arc<AtomicUsize>) {
     };
 
     let mut server = ServerFuture::new(handler);
-    for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
+    // IPv4 loopback is required; IPv6 loopback is best effort (a machine with
+    // IPv6 disabled has no ::1 to bind).
+    for (ip, required) in [
+        (IpAddr::from(Ipv4Addr::LOCALHOST), true),
+        (IpAddr::from(Ipv6Addr::LOCALHOST), false),
+    ] {
         let address = SocketAddr::new(ip, port);
-        let udp = match std::net::UdpSocket::bind(address) {
-            Ok(socket) => socket,
-            Err(error) => {
-                tracing::error!(port, %address, error = %error, "DNS resolver UDP bind failed");
+        let bound = (|| -> std::io::Result<(std::net::UdpSocket, std::net::TcpListener)> {
+            let udp = std::net::UdpSocket::bind(address)?;
+            let tcp = std::net::TcpListener::bind(address)?;
+            udp.set_nonblocking(true)?;
+            tcp.set_nonblocking(true)?;
+            Ok((udp, tcp))
+        })();
+        match bound {
+            Ok((udp, tcp)) => {
+                if let Err(error) = server.register_socket_std(udp) {
+                    tracing::error!(port, error = %error, "DNS resolver UDP registration failed");
+                    return;
+                }
+                if let Err(error) = server.register_listener_std(tcp, TCP_IDLE_TIMEOUT) {
+                    tracing::error!(port, error = %error, "DNS resolver TCP registration failed");
+                    return;
+                }
+            }
+            Err(error) if required => {
+                tracing::error!(port, %address, error = %error, "DNS resolver bind failed");
                 return;
             }
-        };
-        if let Err(error) = server.register_socket_std(udp) {
-            tracing::error!(port, error = %error, "DNS resolver UDP registration failed");
-            return;
-        }
-
-        let tcp = match std::net::TcpListener::bind(address) {
-            Ok(listener) => listener,
             Err(error) => {
-                tracing::error!(port, %address, error = %error, "DNS resolver TCP bind failed");
-                return;
+                tracing::warn!(port, %address, error = %error, "IPv6 DNS resolver not available; continuing on IPv4");
             }
-        };
-        if let Err(error) = server.register_listener_std(tcp, TCP_IDLE_TIMEOUT) {
-            tracing::error!(port, error = %error, "DNS resolver TCP registration failed");
-            return;
         }
     }
 
@@ -319,6 +446,14 @@ mod tests {
     }
 
     #[test]
+    fn ruleset_check_detects_missing_or_wrong_rules() {
+        let good = "table inet mindgate {\n chain output_nat {\n udp dport 53 redirect to :5353\n tcp dport 53 redirect to :5353\n }\n chain output_filter {\n tcp dport 853 reject\n }\n}";
+        assert!(ruleset_is_current(good, 5353));
+        assert!(!ruleset_is_current(good, 5354));
+        assert!(!ruleset_is_current(&good.replace("tcp dport 853 reject", ""), 5353));
+    }
+
+    #[test]
     fn health_query_is_a_valid_single_question_dns_packet() {
         let query = Message::from_vec(&health_query().unwrap()).unwrap();
         assert_eq!(query.id(), 0x4d47);
@@ -329,22 +464,11 @@ mod tests {
     }
 
     #[test]
-    fn static_fallback_ignores_keyword_rules() {
-        let rules = vec![
-            mindgate_common::Rule {
-                kind: RuleKind::Domain,
-                value: "example.com".to_string(),
-            },
-            mindgate_common::Rule {
-                kind: RuleKind::Keyword,
-                value: "adult".to_string(),
-            },
-        ];
-        assert!(rules
-            .iter()
-            .any(|rule| matches!(rule.kind, RuleKind::Domain)
-                && domain_matches(&rule.value, "www.example.com")));
-        assert!(rule_matches_name(&rules[1], "adult-site.test", false));
-        assert!(!rule_matches_name(&rules[1], "adult-site.test", true));
+    fn upstream_parsing_skips_loopback_stub() {
+        let text = "# comment\nnameserver 127.0.0.53\nnameserver 192.168.1.1\nnameserver fe80::1%eth0\nsearch lan\n";
+        let ips = parse_nameservers(text);
+        assert_eq!(ips.len(), 2);
+        assert_eq!(ips[0], "192.168.1.1".parse::<IpAddr>().unwrap());
+        assert!(parse_nameservers("nameserver 127.0.0.53\n").is_empty());
     }
 }
