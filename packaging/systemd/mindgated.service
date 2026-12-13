@@ -1,6 +1,6 @@
 [Unit]
 Description=MindGate enforcement daemon
-Documentation=https://github.com/FrenzyDev-git/MindGate
+Documentation=https://github.com/FaisBuilds/MindGate
 # Up before the network, so a lock that survived a reboot is back in force
 # before the first DNS query.
 After=local-fs.target

@@ -38,7 +38,7 @@ Installed-Size: ${SIZE}
 Depends: libc6, systemd, nftables, e2fsprogs
 Recommends: chromium | google-chrome-stable | brave-browser
 Maintainer: MindGate <noreply@users.noreply.github.com>
-Homepage: https://github.com/FrenzyDev-git/MindGate
+Homepage: https://github.com/FaisBuilds/MindGate
 Description: Simple, stubborn, local website blocker with timed locks
  MindGate blocks websites, paths, subreddits and keywords for a fixed time.
  A root-owned service enforces the lock, a watchdog restarts it, and the lock

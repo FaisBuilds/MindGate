@@ -21,7 +21,7 @@ No account. No telemetry. No root certificate. No TLS interception. Nothing leav
 Debian-family systems (Linux Mint first, also Ubuntu and Debian):
 
 ```bash
-curl -fsSL https://frenzydev-git.github.io/MindGate/apt/install.sh | sudo bash
+curl -fsSL https://faisbuilds.github.io/MindGate/apt/install.sh | sudo bash
 ```
 
 That adds a signed apt repository and installs the package; afterwards `sudo apt install mindgate` and `apt upgrade` work normally. Prefer to read first? The script is [`packaging/web-install.sh`](packaging/web-install.sh). A plain `.deb` is attached to every [release](../../releases). To build it yourself: `packaging/build-deb.sh`.

@@ -1,14 +1,14 @@
 #!/bin/bash
 # MindGate one-command installer for Debian-family systems (Linux Mint, Ubuntu, Debian).
 #
-#   curl -fsSL https://frenzydev-git.github.io/MindGate/apt/install.sh | sudo bash
+#   curl -fsSL https://faisbuilds.github.io/MindGate/apt/install.sh | sudo bash
 #
 # It adds MindGate's signed apt repository and installs the package. After
 # that, `sudo apt install mindgate` and `apt upgrade` work as usual.
 # Read it first if you like: it is short and does only what is listed here.
 set -euo pipefail
 
-REPO_URL="${MINDGATE_REPO_URL:-https://frenzydev-git.github.io/MindGate/apt}"
+REPO_URL="${MINDGATE_REPO_URL:-https://faisbuilds.github.io/MindGate/apt}"
 
 if [[ ${EUID} -ne 0 ]]; then
     echo "Please run this as root: curl -fsSL ${REPO_URL}/install.sh | sudo bash" >&2
