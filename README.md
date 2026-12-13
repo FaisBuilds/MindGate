@@ -69,7 +69,7 @@ Keyword matching ignores case and treats encoded or separated forms the same (`p
 
 ## How it works
 
-One Rust workspace, two binaries: `mg` (the CLI) and `mindgated` (the daemon). See [ARCHITECTURE.md](ARCHITECTURE.md).
+One Rust workspace, two binaries: `mg` (the CLI) and `mindgated` (the daemon). See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 - **DNS:** a local resolver on `127.0.0.1:5353`. nftables redirects all outgoing DNS (port 53, IPv4 and IPv6) to it and rejects DNS-over-TLS. Chromium policy turns off DNS-over-HTTPS.
 - **Fallback:** if the resolver fails, a tiny separate process (`mindgated static-dns`) serves a domain-only blocklist. Only if that fails too is normal DNS restored, loudly, so a bug never takes your internet down.
@@ -94,4 +94,4 @@ Releases: push a `v*` tag; [`release.yml`](.github/workflows/release.yml) builds
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Privacy: [PRIVACY.md](PRIVACY.md).
+MIT. See [LICENSE](LICENSE). Privacy: [PRIVACY.md](docs/PRIVACY.md).
