@@ -20,6 +20,7 @@ use tokio::sync::RwLock;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const POLICY_FILE: &str = "mindgate-v2.json";
+const PATH_RULE_LIMIT: usize = 1000;
 
 /// (browser, managed-policy directory, executables that show it is installed)
 const BROWSERS: &[(&str, &str, &[&str])] = &[
@@ -173,25 +174,26 @@ async fn sync_once(
     }
 
     let rules = rules::snapshot();
-    let (policy_ok, covered, url_entries) = match write_browser_policy(&rules, block_page_running, enforcer.installed) {
-        Ok(result) => result,
-        Err(error) => {
-            set_status(
-                status,
-                V2EnforcementStatus {
-                    active_lock: true,
-                    dns_mode: DnsEnforcementMode::Unavailable,
-                    firewall_active: firewall_table_active(),
-                    browser_policy_active: Some(false),
-                    block_page_running,
-                    covered_browsers: Vec::new(),
-                    url_entries: 0,
-                },
-            )
-            .await;
-            return Err(error).context("failed to write Chromium policy");
-        }
-    };
+    let (policy_ok, covered, url_entries) =
+        match write_browser_policy(&rules, block_page_running, enforcer.installed) {
+            Ok(result) => result,
+            Err(error) => {
+                set_status(
+                    status,
+                    V2EnforcementStatus {
+                        active_lock: true,
+                        dns_mode: DnsEnforcementMode::Unavailable,
+                        firewall_active: firewall_table_active(),
+                        browser_policy_active: Some(false),
+                        block_page_running,
+                        covered_browsers: Vec::new(),
+                        url_entries: 0,
+                    },
+                )
+                .await;
+                return Err(error).context("failed to write Chromium policy");
+            }
+        };
 
     let (port, mode) = if resolvers.primary_healthy().await {
         (dns::PRIMARY_PORT, DnsEnforcementMode::Primary)
@@ -342,12 +344,54 @@ pub fn url_blocklist(rules: &[Rule]) -> Vec<String> {
     urls
 }
 
-pub fn browser_policy(rules: &[Rule], with_search_provider: bool) -> serde_json::Value {
+fn path_extension_id() -> Result<String> {
+    let id = std::env::var("MINDGATE_PATH_EXTENSION_ID")
+        .or_else(|_| fs::read_to_string("/usr/share/mindgate/path-blocker.id"))
+        .context("MindGate's Chromium path-blocker extension is not installed")?;
+    let id = id.trim();
+    if id.len() != 32 || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte)) {
+        anyhow::bail!("MindGate's Chromium path-blocker extension ID is invalid");
+    }
+    Ok(id.to_string())
+}
+
+pub fn browser_policy(
+    rules: &[Rule],
+    with_search_provider: bool,
+    extension_id: Option<&str>,
+) -> serde_json::Value {
+    let url_rules: Vec<Rule> = if extension_id.is_some() {
+        rules
+            .iter()
+            .filter(|rule| rule.kind != RuleKind::Path)
+            .cloned()
+            .collect()
+    } else {
+        rules.to_vec()
+    };
     let mut policy = serde_json::json!({
-        "URLBlocklist": url_blocklist(rules),
+        "URLBlocklist": url_blocklist(&url_rules),
         "DnsOverHttpsMode": "off",
         "BuiltInDnsClientEnabled": false,
     });
+    let paths: Vec<&str> = rules
+        .iter()
+        .filter(|rule| rule.kind == RuleKind::Path)
+        .take(PATH_RULE_LIMIT)
+        .map(|rule| rule.value.as_str())
+        .collect();
+    if let Some(extension_id) = extension_id.filter(|_| !paths.is_empty()) {
+        policy.as_object_mut().unwrap().insert(
+            "3rdparty".into(),
+            serde_json::json!({
+                "extensions": {
+                    extension_id: {
+                        "blockedPaths": paths
+                    }
+                }
+            }),
+        );
+    }
     if with_search_provider {
         let map = policy.as_object_mut().unwrap();
         map.insert("DefaultSearchProviderEnabled".into(), true.into());
@@ -365,11 +409,41 @@ fn write_browser_policy(
     with_search_provider: bool,
     installed_before: bool,
 ) -> Result<(bool, Vec<String>, usize)> {
-    let policy = browser_policy(rules, with_search_provider);
+    let path_rule_count = rules
+        .iter()
+        .filter(|rule| rule.kind == RuleKind::Path)
+        .count();
+    if path_rule_count > PATH_RULE_LIMIT {
+        tracing::error!(
+            entries = path_rule_count,
+            limit = PATH_RULE_LIMIT,
+            "too many page rules for the MindGate browser component; extra rules are not enforced"
+        );
+    }
+    let has_path_rules = rules.iter().any(|rule| rule.kind == RuleKind::Path);
+    let extension_id = if has_path_rules {
+        match path_extension_id() {
+            Ok(id) => Some(id),
+            Err(error) => {
+                if installed_before {
+                    logbook::record("browser", "path-blocker-unavailable", &format!("{error:#}"));
+                } else {
+                    tracing::error!(error = %error, "case-insensitive path blocker is unavailable");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let policy = browser_policy(rules, with_search_provider, extension_id.as_deref());
     let text = serde_json::to_string_pretty(&policy)?;
-    let entries = policy["URLBlocklist"].as_array().map(|a| a.len()).unwrap_or(0);
+    let entries = policy["URLBlocklist"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
     let mut covered = Vec::new();
-    let mut all_ok = true;
+    let mut all_ok = !(has_path_rules && extension_id.is_none());
     for (name, dir) in policy_targets() {
         let path = dir.join(POLICY_FILE);
         let current = fs::read_to_string(&path).ok();
@@ -421,7 +495,6 @@ fn chromium_url_patterns(rule: &Rule) -> Vec<String> {
             if domain.is_empty() || path.is_empty() {
                 Vec::new()
             } else {
-                // Trailing slash ignored: the bare path, anything beneath it.
                 vec![format!("{domain}/{path}")]
             }
         }
@@ -518,14 +591,19 @@ mod tests {
             rule(RuleKind::Path, "reddit.com/r/foo"),
             rule(RuleKind::Keyword, "porn"),
         ];
-        let policy = browser_policy(&rules, true);
+        let extension_id = "a".repeat(32);
+        let policy = browser_policy(&rules, true, Some(&extension_id));
         let urls: Vec<&str> = policy["URLBlocklist"]
             .as_array()
             .unwrap()
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(urls, vec!["reddit.com", "reddit.com/r/foo"]);
+        assert_eq!(urls, vec!["reddit.com"]);
+        assert_eq!(
+            policy["3rdparty"]["extensions"][&extension_id]["blockedPaths"],
+            serde_json::json!(["reddit.com/r/foo"])
+        );
         assert_eq!(policy["DnsOverHttpsMode"], "off");
         assert_eq!(policy["DefaultSearchProviderEnabled"], true);
         assert!(policy["DefaultSearchProviderSearchURL"]
@@ -537,7 +615,7 @@ mod tests {
 
     #[test]
     fn search_provider_is_left_alone_if_block_page_is_down() {
-        let policy = browser_policy(&[], false);
+        let policy = browser_policy(&[], false, None);
         assert!(policy.get("DefaultSearchProviderEnabled").is_none());
     }
 
@@ -548,9 +626,19 @@ mod tests {
 
     #[test]
     fn subreddit_shortcut_becomes_reddit_path() {
+        let extension_id = "a".repeat(32);
+        let policy = browser_policy(&[Rule::detect("r/foo")], false, Some(&extension_id));
+        assert_eq!(
+            policy["3rdparty"]["extensions"][&extension_id]["blockedPaths"],
+            serde_json::json!(["reddit.com/r/foo"])
+        );
         assert_eq!(
             chromium_url_patterns(&Rule::detect("r/foo")),
             vec!["reddit.com/r/foo".to_string()]
+        );
+        assert_eq!(
+            browser_policy(&[Rule::detect("r/foo")], false, None)["URLBlocklist"],
+            serde_json::json!(["reddit.com/r/foo"])
         );
     }
 
@@ -569,15 +657,26 @@ mod tests {
         std::env::set_var("MINDGATE_POLICY_DIR", &dir);
         std::env::set_var("MINDGATE_NO_CHATTR", "1");
         std::env::set_var("MINDGATE_LOG", dir.join("events.log"));
-        let rules = vec![rule(RuleKind::Domain, "example.com")];
+        let extension_id = "a".repeat(32);
+        std::env::set_var("MINDGATE_PATH_EXTENSION_ID", &extension_id);
+        let rules = vec![
+            rule(RuleKind::Domain, "example.com"),
+            rule(RuleKind::Path, "reddit.com/r/askreddit"),
+        ];
         let (ok, covered, entries) = write_browser_policy(&rules, true, false).unwrap();
         assert!(ok && entries == 1 && covered.len() == 1);
         let path = dir.join(POLICY_FILE);
         fs::write(&path, "{}").unwrap(); // tamper
         write_browser_policy(&rules, true, true).unwrap();
-        assert!(fs::read_to_string(&path).unwrap().contains("example.com"));
-        assert!(fs::read_to_string(dir.join("events.log")).unwrap().contains("repaired"));
+        let policy = fs::read_to_string(&path).unwrap();
+        assert!(policy.contains("example.com"));
+        assert!(policy.contains(&extension_id));
+        assert!(policy.contains("reddit.com/r/askreddit"));
+        assert!(fs::read_to_string(dir.join("events.log"))
+            .unwrap()
+            .contains("repaired"));
         remove_browser_policy().unwrap();
         assert!(!path.exists());
+        std::env::remove_var("MINDGATE_PATH_EXTENSION_ID");
     }
 }

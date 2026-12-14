@@ -54,7 +54,7 @@ mg logs                     # blocks and repaired tamper attempts
 | Rule | Where it is enforced | You see |
 |---|---|---|
 | Website `example.com` | Local DNS resolver, all apps | "site can't be reached" |
-| Page `site.com/videos`, subreddit `r/foo` | Chromium's own URL blocklist (policy) | the browser's blocked page |
+| Page `site.com/videos`, subreddit `r/foo` | MindGate's managed Chromium path blocker | the browser's blocked page |
 | Keyword `porn` | DNS (domain names containing it as a whole word, so `sex` does not block `essex.ac.uk`) and address-bar searches | the MindGate amber page for searches |
 
 Keyword matching ignores case and treats encoded or separated forms the same (`porn%20hub`, `p-o-r-n`).
@@ -62,16 +62,18 @@ Keyword matching ignores case and treats encoded or separated forms the same (`p
 ### Honest limits
 
 - **Pages, subreddits and keyword searches work in Chromium-based browsers only.** Firefox is covered by the DNS layer (whole websites) and nothing else. In Firefox, `mg add reddit.com` blocks all of Reddit; `mg add r/foo` does not block just that subreddit.
+- **Path rules use a small managed Chromium extension** so matching is case-insensitive across URLs, including differently capitalized subreddit names. It evaluates request URLs only; it does not read page contents.
 - **Keywords are not scanned in page text, in a typed address's path, or in in-site search boxes.** The optional offline extension that would catch keywords in any URL or in-site search was *not* built: its prototype gate (works on current Chromium browsers) has not been passed, so v2.0 ships without it, as the scope allows. A whole-word keyword also will not catch a run-together name like `pornhub.org`; add that as a website rule.
-- **Chromium's URL list holds 1,000 entries.** `mg blocklist` warns when you get close. Past the limit, extra websites are still blocked by DNS.
-- **Blocks made silently by the browser's own URL list cannot be logged.** `mg logs` says so.
+- **Browser rules are limited to 1,000 domains and 1,000 paths.** `mg blocklist` warns when the combined count approaches the limit. Extra website rules are still blocked by DNS.
+- **Blocks made silently by Chromium policy or the path-blocker extension cannot be logged.** `mg logs` says so.
 - A user who can run `sudo` can always boot a rescue disk. MindGate raises the cost of a weak moment; it is not a defence against a determined root user.
 
 ## How it works
 
 One Rust workspace, two binaries: `mg` (the CLI) and `mindgated` (the daemon). See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-- **DNS:** a local resolver on `127.0.0.1:5353`. nftables redirects all outgoing DNS (port 53, IPv4 and IPv6) to it and rejects DNS-over-TLS. Chromium policy turns off DNS-over-HTTPS.
+- **DNS:** a local resolver on `127.0.0.1:15353`. nftables redirects all outgoing DNS (port 53, IPv4 and IPv6) to it and rejects DNS-over-TLS. Chromium policy turns off DNS-over-HTTPS.
+- **Chromium paths:** a packaged, policy-installed extension applies case-insensitive path rules with Declarative Net Request. Its temporary rules are synchronized from root-managed policy and cleared when the lock ends.
 - **Fallback:** if the resolver fails, a tiny separate process (`mindgated static-dns`) serves a domain-only blocklist. Only if that fails too is normal DNS restored, loudly, so a bug never takes your internet down.
 - **Tamper repair:** deleted firewall rules, browser policy files, the blocklist and the lock file are restored within seconds and logged, never punished. Independent mechanisms with different failure modes: the daemon's 3-second loop, a systemd path unit, the watchdog service, systemd's own watchdog heartbeat, an apt hook, and `chattr +i` on MindGate's files during a lock.
 - **Control:** a root-owned socket (mode 0600) checked by peer UID. No network API. The block-page server listens on `127.0.0.1` only and has no control endpoints.
@@ -85,10 +87,14 @@ Linux with systemd and nftables on x86-64, Debian family first (Linux Mint, Ubun
 ```bash
 cargo build --workspace
 cargo test --workspace
+node --test extension/path-blocker/service_worker.test.cjs
+python3 packaging/test_build_path_blocker.py
 packaging/build-deb.sh          # dist/mindgate_<version>_<arch>.deb
 ```
 
 The daemon honours `MINDGATE_SOCKET`, `MINDGATE_STATE_DIR`, `MINDGATE_LOG`, `MINDGATE_POLICY_DIR`, `MINDGATE_NFTABLES_FILE` and `MINDGATE_NO_CHATTR` so it can be run unprivileged-in-spirit against a scratch directory. `matching.json` holds the shared test vectors for the matcher.
+
+`packaging/build-deb.sh` creates a persistent local signing key for the path-blocker extension at `~/.config/mindgate/path-blocker.pem` (or `$XDG_CONFIG_HOME/mindgate/path-blocker.pem`). Keep it private and do not commit it. Release builds should use the stable `MINDGATE_EXTENSION_PRIVATE_KEY` GitHub secret configured in `.github/workflows/release.yml`.
 
 Releases: push a `v*` tag; [`release.yml`](.github/workflows/release.yml) builds the `.deb`, attaches it and publishes the signed apt repository (setup steps are at the top of that file).
 

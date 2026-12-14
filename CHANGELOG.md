@@ -7,7 +7,7 @@ MindGate v2: a system-level, command-line blocker. v1 (the browser extension and
 ### Added
 
 - **Domain and subdomain blocking in every app**, via a local DNS resolver. Firewall rules (nftables, IPv4 and IPv6) force all DNS to it and reject DNS-over-TLS; Chromium policy turns off DNS-over-HTTPS.
-- **Path and subreddit rules** in Chromium-based browsers through the browser's own URL blocklist. `mg add r/foo` is a shortcut for `reddit.com/r/foo`.
+- **Path and subreddit rules** in Chromium-based browsers through a locally packaged managed extension, with case-insensitive URL matching. `mg add r/foo` is a shortcut for `reddit.com/r/foo`.
 - **Keyword rules** (3+ characters, whole word) for domain names and address-bar searches, with an amber block page served from `127.0.0.1`.
 - **Persistent timed locks** (`mg lock 25m`, `2h`, `3d`, `1d12h`, `2w`; up to 7 days). Monotonic clock inside a boot, forward-only wall clock across reboots; clock changes cannot shorten a lock. First lock is a 5-minute trial. Locks of a day or more need a typed end date. No `forever`, no `unlock`.
 - **Tamper repair and logging:** firewall rules, policy files, the blocklist and the lock file are restored and logged. systemd `WatchdogSec` heartbeat, a path unit, a watchdog unit, an apt hook, and `chattr +i` on MindGate's files during a lock.
@@ -30,7 +30,7 @@ MindGate v2: a system-level, command-line blocker. v1 (the browser extension and
 
 ### Removed
 
-- The browser extension, native messaging, the heartbeat protocol, the browser-killing guardian, the lock lease and the systemd-logind adapter, and `forever` locks.
+- The v1 browser extension, native messaging, the heartbeat protocol, the browser-killing guardian, the lock lease and the systemd-logind adapter, and `forever` locks.
 
 ### Known limits
 

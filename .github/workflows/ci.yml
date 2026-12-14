@@ -10,7 +10,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - run: sudo apt-get update && sudo apt-get install -y nftables
+      - run: python3 packaging/test_build_path_blocker.py
+      - run: node --test extension/path-blocker/service_worker.test.cjs
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --locked -- -D warnings

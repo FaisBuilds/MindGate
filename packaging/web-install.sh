@@ -1,4 +1,5 @@
-#!/bin/bash
+mg add example.com
+mg lock 5m#!/bin/bash
 # MindGate one-command installer for Debian-family systems (Linux Mint, Ubuntu, Debian).
 #
 #   curl -fsSL https://faisbuilds.github.io/MindGate/apt/install.sh | sudo bash

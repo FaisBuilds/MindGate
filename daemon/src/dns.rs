@@ -17,7 +17,7 @@ use std::sync::{
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
-pub const PRIMARY_PORT: u16 = 5353;
+pub const PRIMARY_PORT: u16 = 15353;
 pub const FALLBACK_PORT: u16 = 5354;
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -437,8 +437,8 @@ mod tests {
     #[test]
     fn nft_rules_redirect_dns_and_block_dot_for_root_and_user_traffic() {
         let rules = nft_rules(PRIMARY_PORT);
-        assert!(rules.contains("udp dport 53 redirect to :5353"));
-        assert!(rules.contains("tcp dport 53 redirect to :5353"));
+        assert!(rules.contains("udp dport 53 redirect to :15353"));
+        assert!(rules.contains("tcp dport 53 redirect to :15353"));
         assert!(rules.contains("tcp dport 853 reject"));
         assert!(rules.contains("meta skuid 0 return"));
         assert!(rules.contains("hook output"));
@@ -447,10 +447,10 @@ mod tests {
 
     #[test]
     fn ruleset_check_detects_missing_or_wrong_rules() {
-        let good = "table inet mindgate {\n chain output_nat {\n udp dport 53 redirect to :5353\n tcp dport 53 redirect to :5353\n }\n chain output_filter {\n tcp dport 853 reject\n }\n}";
-        assert!(ruleset_is_current(good, 5353));
+        let good = "table inet mindgate {\n chain output_nat {\n udp dport 53 redirect to :15353\n tcp dport 53 redirect to :15353\n }\n chain output_filter {\n tcp dport 853 reject\n }\n}";
+        assert!(ruleset_is_current(good, 15353));
         assert!(!ruleset_is_current(good, 5354));
-        assert!(!ruleset_is_current(&good.replace("tcp dport 853 reject", ""), 5353));
+        assert!(!ruleset_is_current(&good.replace("tcp dport 853 reject", ""), 15353));
     }
 
     #[test]
