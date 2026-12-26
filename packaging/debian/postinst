@@ -1,16 +1,14 @@
 #!/bin/sh
+# Idempotent postinst: reloads systemd only and never alters an active window.
 set -e
 case "$1" in
     configure)
-        install -d -m 0700 /var/lib/mindgate /var/log/mindgate
         if [ -d /run/systemd/system ]; then
-            systemctl daemon-reload || true
-            systemctl enable mindgated.service mindgate-watchdog.service mindgate-repair.path >/dev/null 2>&1 || true
-            systemctl restart mindgated.service || true
-            systemctl restart mindgate-watchdog.service || true
-            systemctl restart mindgate-repair.path || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
         fi
-        echo "MindGate is installed. Try: mg add example.com   then   mg lock 5m"
+        if [ ! -f /etc/gauntlet/config.toml ]; then
+            echo "Gauntlet installed. Run: sudo gauntlet init"
+        fi
         ;;
 esac
 exit 0

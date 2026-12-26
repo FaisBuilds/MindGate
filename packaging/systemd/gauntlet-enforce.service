@@ -1,0 +1,7 @@
+[Unit]
+Description=Gauntlet schedule enforcement check
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/gauntlet enforce

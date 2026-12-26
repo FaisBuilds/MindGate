@@ -1,8 +1,0 @@
-[Unit]
-Description=MindGate one-shot repair of policy and firewall files
-StartLimitIntervalSec=0
-
-[Service]
-Type=oneshot
-ExecStart=/usr/sbin/mindgated repair
-User=root

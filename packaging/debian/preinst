@@ -1,13 +1,4 @@
 #!/bin/sh
+# Idempotent preinst: never alters an active window (safe for unattended-upgrades).
 set -e
-# Refuse to replace MindGate while a lock is running: an upgrade (or a
-# downgrade to a broken build) would be a way around the lock.
-case "$1" in
-    upgrade)
-        if [ -x /usr/bin/mg ] && /usr/bin/mg is-locked; then
-            echo "mindgate: a lock is running, so the package cannot be upgraded until it ends (see: mg status)." >&2
-            exit 1
-        fi
-        ;;
-esac
 exit 0

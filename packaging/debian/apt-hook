@@ -1,5 +1,0 @@
-// MindGate: before and after every package-manager run, make sure the
-// service is running and the lock's files are in place. Does nothing when no
-// lock is running.
-DPkg::Pre-Invoke  { "/usr/sbin/mindgated repair >/dev/null 2>&1 || true"; };
-DPkg::Post-Invoke { "/usr/sbin/mindgated repair >/dev/null 2>&1 || true"; };

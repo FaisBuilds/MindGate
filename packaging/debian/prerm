@@ -1,15 +1,16 @@
 #!/bin/sh
+# Refuse removal during an active window; cleanly stop units when outside a window.
 set -e
 case "$1" in
-    remove|purge|deconfigure)
-        # Refused during a lock. There are no endless locks, so this always
-        # ends: wait for the timer.
-        if [ -x /usr/bin/mg ] && /usr/bin/mg is-locked; then
-            echo "mindgate: a lock is running, so MindGate cannot be removed until it ends (see: mg status)." >&2
+    remove|purge)
+        if [ -f /var/lib/gauntlet/state.json ] && grep -q '"in_window":[[:space:]]*true' /var/lib/gauntlet/state.json; then
+            echo "Cannot remove Gauntlet: a blocking window is active." >&2
+            echo "Wait until the window ends, then run: sudo gauntlet uninstall" >&2
             exit 1
         fi
         if [ -d /run/systemd/system ]; then
-            systemctl disable --now mindgate-repair.path mindgate-watchdog.service mindgated.service >/dev/null 2>&1 || true
+            systemctl disable --now gauntlet-enforce.timer >/dev/null 2>&1 || true
+            systemctl stop gauntlet-enforce.service gauntlet-dnsmasq.service >/dev/null 2>&1 || true
         fi
         ;;
 esac

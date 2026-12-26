@@ -1,0 +1,9 @@
+[Unit]
+Description=Gauntlet local DNS blocker (dnsmasq)
+After=network.target systemd-resolved.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/gauntlet/dnsmasq.conf --pid-file= --user=nobody
+Restart=on-failure
+RestartSec=2s

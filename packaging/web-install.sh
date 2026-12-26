@@ -1,39 +1,66 @@
-mg add example.com
-mg lock 5m#!/bin/bash
-# MindGate one-command installer for Debian-family systems (Linux Mint, Ubuntu, Debian).
+#!/bin/sh
+# Gauntlet one-command installer for Ubuntu Desktop (v1).
 #
-#   curl -fsSL https://faisbuilds.github.io/MindGate/apt/install.sh | sudo bash
+# Read before running:
+#   curl -fsSL https://raw.githubusercontent.com/FaisBuilds/Gauntlet/main/packaging/web-install.sh
+# Install:
+#   curl -fsSL https://raw.githubusercontent.com/FaisBuilds/Gauntlet/main/packaging/web-install.sh | sh
 #
-# It adds MindGate's signed apt repository and installs the package. After
-# that, `sudo apt install mindgate` and `apt upgrade` work as usual.
-# Read it first if you like: it is short and does only what is listed here.
-set -euo pipefail
+# What this script does:
+#   1. Detects CPU architecture and downloads the .deb + SHA256SUMS from GitHub Releases.
+#   2. Verifies the SHA-256 checksum of the downloaded .deb.
+#   3. Asks for sudo and installs the package via `apt-get install`.
+set -eu
 
-REPO_URL="${MINDGATE_REPO_URL:-https://faisbuilds.github.io/MindGate/apt}"
+REPO="${GAUNTLET_REPO:-FaisBuilds/Gauntlet}"
+ARCH="$(dpkg --print-architecture)"
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
 
-if [[ ${EUID} -ne 0 ]]; then
-    echo "Please run this as root: curl -fsSL ${REPO_URL}/install.sh | sudo bash" >&2
+if [ "$(uname -s)" != "Linux" ] || ! command -v apt-get >/dev/null 2>&1; then
+    echo "Gauntlet v1 supports Ubuntu Desktop with apt and systemd." >&2
     exit 1
 fi
-if ! command -v apt-get >/dev/null 2>&1; then
-    echo "MindGate v2.0 supports Debian-family systems (apt). Download the .deb from the releases page instead." >&2
+
+if [ -n "${GAUNTLET_RELEASE_URL:-}" ]; then
+    BASE_URL="${GAUNTLET_RELEASE_URL%/}"
+else
+    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+fi
+
+echo "Downloading SHA256SUMS..."
+curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMPDIR}/SHA256SUMS"
+
+DEB_NAME="$(awk -v arch="_${ARCH}.deb" '$2 ~ arch"$" {print $2; exit}' "${TMPDIR}/SHA256SUMS")"
+if [ -z "$DEB_NAME" ]; then
+    echo "No .deb package found for architecture '${ARCH}' in SHA256SUMS." >&2
     exit 1
 fi
 
-apt-get update -qq
-apt-get install -y -qq ca-certificates curl gnupg nftables >/dev/null
+echo "Downloading ${DEB_NAME}..."
+curl -fsSL "${BASE_URL}/${DEB_NAME}" -o "${TMPDIR}/${DEB_NAME}"
 
-install -d -m 0755 /usr/share/keyrings
-curl -fsSL "${REPO_URL}/mindgate.gpg" -o /usr/share/keyrings/mindgate.gpg
-chmod 0644 /usr/share/keyrings/mindgate.gpg
+echo "Verifying SHA-256 checksum..."
+EXPECTED="$(awk -v f="$DEB_NAME" '$2 == f {print $1; exit}' "${TMPDIR}/SHA256SUMS")"
+ACTUAL="$(sha256sum "${TMPDIR}/${DEB_NAME}" | awk '{print $1}')"
+if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "Checksum verification FAILED for ${DEB_NAME}." >&2
+    echo "  expected: ${EXPECTED}" >&2
+    echo "  actual:   ${ACTUAL}" >&2
+    exit 1
+fi
+echo "Checksum OK."
 
-echo "deb [signed-by=/usr/share/keyrings/mindgate.gpg] ${REPO_URL} stable main" \
-    > /etc/apt/sources.list.d/mindgate.list
-
-apt-get update -qq
-apt-get install -y mindgate
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Installing ${DEB_NAME}..."
+    apt-get update -qq
+    apt-get install -y "${TMPDIR}/${DEB_NAME}"
+else
+    echo "Installing ${DEB_NAME} (requires sudo)..."
+    sudo apt-get update -qq
+    sudo apt-get install -y "${TMPDIR}/${DEB_NAME}"
+fi
 
 echo
-echo "MindGate is installed. Next:"
-echo "  mg add example.com     # choose what to block"
-echo "  mg lock 5m             # your first lock is a 5-minute trial"
+echo "Gauntlet is installed. Next:"
+echo "  sudo gauntlet init    # runs pre-flight checks and a 5-minute trial window"

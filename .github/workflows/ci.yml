@@ -10,13 +10,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: sudo apt-get update && sudo apt-get install -y nftables
-      - run: python3 packaging/test_build_path_blocker.py
-      - run: node --test extension/path-blocker/service_worker.test.cjs
-      - run: cargo build --workspace --locked
-      - run: cargo test --workspace --locked
-      - run: cargo clippy --workspace --locked -- -D warnings
-        continue-on-error: true
+      - name: Verify dev-escape is not a default feature
+        run: |
+          if grep -E '^default\s*=.*dev-escape' Cargo.toml; then
+            echo "ERROR: dev-escape must never be enabled by default." >&2
+            exit 1
+          fi
+      - name: Run default test suite
+        run: cargo test --locked
+      - name: Run dev-escape feature tests
+        run: cargo test --locked --features dev-escape
+      - name: Clippy check
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build release binary without dev-escape
+        run: |
+          cargo build --release --locked
+          if ./target/release/gauntlet --help | grep -q 'dev-escape'; then
+            echo "ERROR: release binary must not include dev-escape." >&2
+            exit 1
+          fi

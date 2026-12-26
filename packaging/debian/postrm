@@ -1,33 +1,37 @@
 #!/bin/sh
+# On purge, leave the system indistinguishable from before install.
 set -e
-# Remove everything MindGate put on the machine: firewall table, browser
-# policy files, services. Purge also removes the blocklist and logs.
-cleanup_enforcement() {
-    if command -v nft >/dev/null 2>&1; then
-        nft destroy table inet mindgate >/dev/null 2>&1 || nft delete table inet mindgate >/dev/null 2>&1 || true
-    fi
-    for f in /etc/nftables.d/mindgate-v2.nft \
-             /etc/opt/chrome/policies/managed/mindgate-v2.json \
-             /etc/chromium/policies/managed/mindgate-v2.json \
-             /etc/brave/policies/managed/mindgate-v2.json \
-             /etc/opt/edge/policies/managed/mindgate-v2.json; do
-        [ -e "$f" ] || continue
-        chattr -i "$f" 2>/dev/null || true
-        rm -f "$f"
-    done
-}
 case "$1" in
     remove|purge)
-        cleanup_enforcement
-        rm -f /run/mindgate/mindgate.sock
-        rmdir /run/mindgate 2>/dev/null || true
-        if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+        if command -v nft >/dev/null 2>&1; then
+            nft delete table inet gauntlet >/dev/null 2>&1 || true
+        fi
+        rm -f /etc/systemd/system/gauntlet-enforce.service \
+              /etc/systemd/system/gauntlet-enforce.timer \
+              /etc/systemd/system/gauntlet-dnsmasq.service \
+              /etc/systemd/resolved.conf.d/gauntlet.conf \
+              /etc/sudoers.d/99-gauntlet
+        rmdir /etc/systemd/resolved.conf.d 2>/dev/null || true
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
         ;;
 esac
 case "$1" in
     purge)
-        chattr -i -R /var/lib/mindgate 2>/dev/null || true
-        rm -rf /var/lib/mindgate /var/log/mindgate
+        rm -rf /etc/gauntlet /var/lib/gauntlet
+        for f in \
+            /var/snap/chromium/current/policies/managed/gauntlet-doh.json \
+            /etc/chromium/policies/managed/gauntlet-doh.json \
+            /etc/opt/chrome/policies/managed/gauntlet-doh.json \
+            /etc/brave/policies/managed/gauntlet-doh.json; do
+            if [ -f "$f" ]; then
+                rm -f "$f"
+                d="$(dirname "$f")"
+                rmdir "$d" 2>/dev/null || true
+                rmdir "$(dirname "$d")" 2>/dev/null || true
+            fi
+        done
         ;;
 esac
 exit 0

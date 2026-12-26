@@ -1,20 +1,44 @@
-[workspace]
-resolver = "2"
-members = ["common", "daemon", "cli"]
-
-[workspace.package]
-version = "2.0.0"
+[package]
+name = "gauntlet"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
+description = "Schedule-based self-control website blocker for Ubuntu desktops"
+repository = "https://github.com/FaisBuilds/Gauntlet"
 
-# Shared dependency versions. Every crate in the workspace pulls these
-# via `xxx.workspace = true` so we don't get three different serde
-# versions silently drifting apart.
-[workspace.dependencies]
+[[bin]]
+name = "gauntlet"
+path = "src/main.rs"
+
+[features]
+default = []
+# VM-only development escape hatch: ends an active window immediately.
+# CI rejects any release build with this feature enabled.
+dev-escape = []
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-anyhow = "1"
-thiserror = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "fs", "process", "signal"] }
-tracing = "0.1"
-tracing-subscriber = "0.3"
+sha2 = "0.10"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[package.metadata.deb]
+maintainer = "Gauntlet <noreply@users.noreply.github.com>"
+section = "utils"
+priority = "optional"
+depends = "$auto, systemd, nftables, dnsmasq-base"
+assets = [
+    ["target/release/gauntlet", "usr/bin/gauntlet", "755"],
+    ["packaging/systemd/gauntlet-enforce.service", "usr/lib/systemd/system/gauntlet-enforce.service", "644"],
+    ["packaging/systemd/gauntlet-enforce.timer", "usr/lib/systemd/system/gauntlet-enforce.timer", "644"],
+    ["packaging/systemd/gauntlet-dnsmasq.service", "usr/lib/systemd/system/gauntlet-dnsmasq.service", "644"],
+    ["README.md", "usr/share/doc/gauntlet/README.md", "644"],
+    ["LICENSE", "usr/share/doc/gauntlet/copyright", "644"],
+]

@@ -1,41 +1,18 @@
 # Changelog
 
-## [2.0.0]
+## [0.1.0] - 2026-12-26
 
-MindGate v2: a system-level, command-line blocker. v1 (the browser extension and its heartbeat daemon) is discontinued and removed; it remains in the git history.
+Gauntlet v1 (PRD Revision 2 — Ubuntu-first): a single-binary, schedule-based self-control website blocker for Ubuntu desktops. Replaces the earlier daemon/browser-extension prototype (preserved in git history).
 
 ### Added
 
-- **Domain and subdomain blocking in every app**, via a local DNS resolver. Firewall rules (nftables, IPv4 and IPv6) force all DNS to it and reject DNS-over-TLS; Chromium policy turns off DNS-over-HTTPS.
-- **Path and subreddit rules** in Chromium-based browsers through a locally packaged managed extension, with case-insensitive URL matching. `mg add r/foo` is a shortcut for `reddit.com/r/foo`.
-- **Keyword rules** (3+ characters, whole word) for domain names and address-bar searches, with an amber block page served from `127.0.0.1`.
-- **Persistent timed locks** (`mg lock 25m`, `2h`, `3d`, `1d12h`, `2w`; up to 7 days). Monotonic clock inside a boot, forward-only wall clock across reboots; clock changes cannot shorten a lock. First lock is a 5-minute trial. Locks of a day or more need a typed end date. No `forever`, no `unlock`.
-- **Tamper repair and logging:** firewall rules, policy files, the blocklist and the lock file are restored and logged. systemd `WatchdogSec` heartbeat, a path unit, a watchdog unit, an apt hook, and `chattr +i` on MindGate's files during a lock.
-- **Fallback resolver** in a separate process (`mindgated static-dns`), then fail-open with a loud log entry.
-- **`mg`** CLI: `add`, `remove`, `blocklist` (+ `export` / `import`), `lock`, `status`, `logs`.
-- **Packaging:** `.deb` (`packaging/build-deb.sh`), signed apt repository script, one-command installer, GitHub Actions for CI and releases. `apt remove` and package upgrades are refused during a lock.
-
-### Fixed (relative to the v2 work in progress)
-
-- The resolver panicked on startup with current tokio (blocking sockets were registered); sockets are now non-blocking.
-- A machine without IPv6 loopback could not start the resolver at all and would silently fail open; IPv6 is now best effort.
-- Resolving through the systemd-resolved stub looped back through the firewall redirect; the resolver now asks the real upstream servers.
-- `example.com` matched `example.com.evil.org` and `my-example.com`; domain rules now match whole labels only.
-- Multi-word and separated keywords (`porn hub`, `p-o-r-n`) never matched; they do now.
-- Percent-decoding corrupted non-ASCII text and could panic on odd input.
-- The shared `matching.json` vectors were never executed; they are now a test.
-- The control socket was world-writable and accepted an "owner" UID; it is now root-only, mode 0600.
-- Lock timing used the wall clock and was readable and editable from user space.
-- Chromium path patterns did not ignore trailing slashes.
+- **Walking skeleton & schedule engine (`Feature 1`)**: `gauntlet init`, `gauntlet status`, `gauntlet schedule show | set | add`, `gauntlet enforce`, `gauntlet-enforce.service` + 1-minute `gauntlet-enforce.timer` (`Persistent=true`), world-readable `/var/lib/gauntlet/state.json`, overnight windows, reboot survival, and suspend/resume reconciliation.
+- **The sudo window (`Feature 2`)**: SHA-256 verified atomic sudo backups (`sudo-backup.json` + `sudo-backup.last-good.json`), fail-toward-access (SEC-5) on missing/corrupt backups, pre-flight auditing (unhandled sudoers rules, root password, root-equivalent groups, other sudo users, root cron/`at`/timers), `/etc/sudoers.d/99-gauntlet` (`!ALL` + `/usr/bin/gauntlet add *`) validated via `visudo -cf`, `sudo`/`admin` group removal, cached sudo timestamp invalidation (`/run/sudo/ts` and `/run/sudo-rs/ts`), pre-window root shell termination (including `tmux`), strict SEC-1/SEC-2 `gauntlet add` domain gatekeeper, and break-glass `gauntlet recover`.
+- **Wildcard DNS blocking (`Feature 3`)**: Gauntlet-owned `gauntlet-dnsmasq.service` using `dnsmasq-base` (`address=/<domain>/#`) forwarding unblocked queries to `/run/systemd/resolve/resolv.conf`, `gauntlet remove` (outside windows only), `gauntlet list` (no root), and immediate mid-window reload on `gauntlet add`.
+- **DNS lockdown, DoH/DoT off & 60s fail-open (`Feature 4`)**: Dedicated `table inet gauntlet` nftables table (IPv4/IPv6 port 53 redirect, port 853 drop, coexists with `ufw`/Docker), persistent DoH-off browser policies (Chromium snap/deb, Chrome, Brave, Firefox) with explicit covered/uncovered reporting in `gauntlet status`, `use-application-dns.net` (`NXDOMAIN`) canary, public DoH hostname blocking, and a 60-second resolver-down fail-open safety net.
+- **Packaging, 5-minute trial & clean uninstall (`Feature 5`)**: `.deb` build script (`packaging/build-deb.sh`) with `SHA256SUMS` and `dev-escape` release guard, idempotent Debian maintainer scripts, checksum-verified one-command installer (`packaging/web-install.sh`), real 5-minute first-run trial window (`gauntlet-trial.example.com`), and `gauntlet uninstall`.
+- **Verification & VM harness**: 31 automated unit/integration tests, 3 mutation checks (M1–M3), unprivileged QEMU/KVM Ubuntu VM manager (`tests/vm/vm.sh`), live VM verification scripts (`tests/vm/test_feature1.sh`–`test_feature5.sh`), and updated `TEST_PLAN.md`.
 
 ### Removed
 
-- The v1 browser extension, native messaging, the heartbeat protocol, the browser-killing guardian, the lock lease and the systemd-logind adapter, and `forever` locks.
-
-### Known limits
-
-See "Honest limits" in the README. The optional keyword extension was not built (its prototype gate has not passed).
-
-## Earlier
-
-0.1.x was the v1 extension-based release.
+- Legacy multi-crate daemon (`common/`, `daemon/`, `cli/`), custom hickory DNS server, block-page server, watchdog scripts, apt hook, `chattr +i`, and Chromium path-blocker extension.
