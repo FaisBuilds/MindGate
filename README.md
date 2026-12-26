@@ -32,7 +32,7 @@ That adds a signed apt repository and installs the package; afterwards `sudo apt
 mg add example.com          # a website: also www. and every subdomain, in every app
 mg add reddit.com/r/foo     # a page and everything under it (Chromium browsers)
 mg add r/foo                # shortcut for a subreddit
-mg add porn                 # a keyword (at least 3 characters)
+mg add games                 # a keyword (at least 3 characters)
 mg blocklist                # what is blocked; also: mg blocklist export / import <file>
 mg lock 5m                  # your first lock is a 5-minute trial
 mg lock 2h                  # then 25m, 2h, 3d, 1d12h, 2w ... up to 7 days
@@ -55,15 +55,15 @@ mg logs                     # blocks and repaired tamper attempts
 |---|---|---|
 | Website `example.com` | Local DNS resolver, all apps | "site can't be reached" |
 | Page `site.com/videos`, subreddit `r/foo` | MindGate's managed Chromium path blocker | the browser's blocked page |
-| Keyword `porn` | DNS (domain names containing it as a whole word, so `sex` does not block `essex.ac.uk`) and address-bar searches | the MindGate amber page for searches |
+| Keyword `games` | DNS (domain names containing it as a whole word, so `sex` does not block `essex.ac.uk`) and address-bar searches | the MindGate amber page for searches |
 
-Keyword matching ignores case and treats encoded or separated forms the same (`porn%20hub`, `p-o-r-n`).
+Keyword matching ignores case and treats encoded or separated forms the same (`game%20port`, `g-a-m-e`).
 
 ### Honest limits
 
 - **Pages, subreddits and keyword searches work in Chromium-based browsers only.** Firefox is covered by the DNS layer (whole websites) and nothing else. In Firefox, `mg add reddit.com` blocks all of Reddit; `mg add r/foo` does not block just that subreddit.
 - **Path rules use a small managed Chromium extension** so matching is case-insensitive across URLs, including differently capitalized subreddit names. It evaluates request URLs only; it does not read page contents.
-- **Keywords are not scanned in page text, in a typed address's path, or in in-site search boxes.** The optional offline extension that would catch keywords in any URL or in-site search was *not* built: its prototype gate (works on current Chromium browsers) has not been passed, so v2.0 ships without it, as the scope allows. A whole-word keyword also will not catch a run-together name like `pornhub.org`; add that as a website rule.
+- **Keywords are not scanned in page text, in a typed address's path, or in in-site search boxes.** The optional offline extension that would catch keywords in any URL or in-site search was *not* built: its prototype gate (works on current Chromium browsers) has not been passed, so v2.0 ships without it, as the scope allows. A whole-word keyword also will not catch a run-together name like `steam.com`; add that as a website rule.
 - **Browser rules are limited to 1,000 domains and 1,000 paths.** `mg blocklist` warns when the combined count approaches the limit. Extra website rules are still blocked by DNS.
 - **Blocks made silently by Chromium policy or the path-blocker extension cannot be logged.** `mg logs` says so.
 - A user who can run `sudo` can always boot a rescue disk. MindGate raises the cost of a weak moment; it is not a defence against a determined root user.
